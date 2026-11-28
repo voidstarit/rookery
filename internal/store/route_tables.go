@@ -242,10 +242,27 @@ func (s *Store) UpsertNetworkRouteTable(ctx context.Context, networkID int64, na
 }
 
 // DeleteRouteTablesByNetwork removes the route-table records owned by a
-// network.
+// network together with every route stored in those tables. Routes have no
+// foreign key to route_tables, so deleting the table records without their
+// routes leaves orphan entries that reconciliation retries forever.
 func (s *Store) DeleteRouteTablesByNetwork(ctx context.Context, networkID int64) error {
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM route_tables WHERE network_id = ?`, networkID); err != nil {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin delete network route tables: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM routes
+		WHERE table_id IN (SELECT table_id FROM route_tables WHERE network_id = ?)`,
+		networkID); err != nil {
+		return fmt.Errorf("delete routes in network route tables: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM route_tables WHERE network_id = ?`, networkID); err != nil {
 		return fmt.Errorf("delete network route tables: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit delete network route tables: %w", err)
 	}
 	return nil
 }
