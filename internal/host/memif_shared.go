@@ -287,7 +287,35 @@ func (n *sharedNetwork) serveDHCPv4(ctx context.Context, component *sharedDHCPv4
 		}
 		if _, err := component.conn.WriteTo(reply.ToBytes(), dst); err != nil {
 			log.Warn().Int64("vnf_id", component.vnfID).Stringer("dst", dst).Err(err).Msg("shared DHCPv4 write failed")
+			continue
 		}
+		n.clearNeighborsAfterACK(reply)
+	}
+}
+
+// clearNeighborsAfterACK drops the shared stack's cached client MACs once a
+// DHCPv4 client commits to a lease. A client can reuse an address with a
+// different interface MAC, for example after a Terraform replace recreates its
+// interface. The DNS VNF shares this stack, so a stale IP-to-MAC entry makes
+// its unicast replies follow the previous MAC until the entry expires.
+func (n *sharedNetwork) clearNeighborsAfterACK(reply *dhcpv4.DHCPv4) {
+	if n == nil || reply == nil || reply.MessageType() != dhcpv4.MessageTypeAck {
+		return
+	}
+	n.clearNeighbors()
+}
+
+// clearNeighbors removes every cached IPv4-to-MAC mapping from the shared
+// stack so the next outbound packet resolves the current MAC with ARP.
+func (n *sharedNetwork) clearNeighbors() {
+	if n == nil || n.stack == nil {
+		return
+	}
+	if err := n.stack.ClearNeighbors(1, header.IPv4ProtocolNumber); err != nil {
+		log.Warn().
+			Int64("network_id", n.networkID).
+			Str("error", err.String()).
+			Msg("could not clear shared VNF neighbor cache")
 	}
 }
 

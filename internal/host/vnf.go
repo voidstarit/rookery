@@ -365,6 +365,21 @@ func (m *VNFManager) Stop(ctx context.Context, vnfID int64, removeLeases bool) e
 	return m.stop(ctx, vnfID, removeLeases)
 }
 
+// clearSharedNeighbors drops the shared VNF stack's cached IPv4-to-MAC
+// mappings for a network. The DNS VNF runs on that stack, and a DHCPv4
+// reservation can move an address to a different interface MAC.
+func (m *VNFManager) clearSharedNeighbors(networkID int64) {
+	if networkID < 1 {
+		return
+	}
+	m.mu.Lock()
+	network := m.shared[networkID]
+	m.mu.Unlock()
+	if network != nil {
+		network.clearNeighbors()
+	}
+}
+
 // Reload swaps a running runtime's type-specific configuration in place. The
 // process, the CoreDHCP socket, the DNS listener, the lease file, and the GoBGP
 // server all stay up; only the handler or advertised prefix set changes. It
@@ -396,6 +411,10 @@ func (m *VNFManager) Reload(ctx context.Context, vnf store.VNF) error {
 			return err
 		}
 		m.registerDHCPConfig(vnf)
+		// A reservation or option write can move an address to a new interface
+		// MAC. The DNS VNF shares the network stack, so drop its cached client
+		// MACs before the next guest boots.
+		m.clearSharedNeighbors(vnf.NetworkID)
 		return nil
 	case store.VNFTypeDHCPv6:
 		if managed.servers == nil {

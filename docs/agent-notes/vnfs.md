@@ -138,7 +138,10 @@ defaults to `shared`; a DHCPv4 parent `transport` overrides it with `shared`, `d
 socket `<memif-dir>/net-<id>.sock`, high-bit socket ID) and stores it in `networks.vnf_memif_*`;
 reconciliation recreates it after a VPP restart. The first shared activation creates the network
 BVI (`bvi<id>`) owning the gateway `.1` and assigns `.2` to the shared gVisor stack. All DHCPv4
-servers and the DNS server on that network share one stack on that memif.
+servers and the DNS server on that network share one stack on that memif. The stack's IPv4
+neighbor cache is cleared after a DHCPv4 ACK and when a DHCPv4 VNF reloads, so an address that
+moves to a new interface MAC (for example a Terraform replace that reuses a static reservation)
+does not leave DNS replies following the previous MAC.
 
 The daemon must receive `host.NetworkVNFMemifID(networkID)` (the high-bit memif interface ID) for
 the shared memif handshake, not the network's VPP `sw_if_index`; an ID mismatch makes VPP drop the
