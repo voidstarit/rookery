@@ -66,3 +66,15 @@ func TestDeleteRouteTablesByNetworkRemovesRoutes(t *testing.T) {
 		t.Fatalf("unrelated route table was removed: %v", err)
 	}
 }
+
+// TestDeleteRouteTablesByNetworkClosedStore exercises the transaction startup
+// failure path: a closed store cannot begin the cleanup transaction.
+func TestDeleteRouteTablesByNetworkClosedStore(t *testing.T) {
+	st := newTestStore(t)
+	if err := st.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+	if err := st.DeleteRouteTablesByNetwork(context.Background(), 1); err == nil {
+		t.Fatal("expected an error from a closed store")
+	}
+}
