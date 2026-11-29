@@ -104,7 +104,9 @@ the network has VNFs, host taps, legacy DHCP configuration, or a BVI/gateway; th
 reserved for networks and cannot be created manually. `ensureNetworkRouteTable` upserts
 `route_tables` records (`network-<name>`, `network_id` set, `managed`) for both families so they
 appear in the **Route tables** UI and accept static routes; `DeleteRouteTablesByNetwork` removes
-them with the network. The BVI, shared network memif, per-VNF tap/memif, and vhost-user interfaces
+them with the network. It deletes the routes stored in those tables first: `routes` has no foreign
+key to `route_tables`, and an orphan route makes startup reconciliation fail and retry every five
+seconds. The BVI, shared network memif, per-VNF tap/memif, and vhost-user interfaces
 are bound to the network table with `sw_interface_set_table`, so overlapping BVI addresses are
 isolated. `reconcileVNFBindings` also moves already-running VNF interfaces into the network VRF
 after an upgrade. The first five host addresses of each prefix are reserved for Rookery: `.1` is the
