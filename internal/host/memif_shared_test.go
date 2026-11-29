@@ -97,6 +97,19 @@ func TestClearNeighborsAfterACK(t *testing.T) {
 	n.clearNeighborsAfterACK(nil)
 }
 
+// TestClearNeighborsNoopAndError covers the nil guards and the warning path
+// when the shared stack has no IPv4 NIC to clear.
+func TestClearNeighborsNoopAndError(t *testing.T) {
+	var nilNetwork *sharedNetwork
+	nilNetwork.clearNeighbors()
+	(&sharedNetwork{}).clearNeighbors()
+
+	empty := stack.New(stack.Options{
+		NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, arp.NewProtocol},
+	})
+	(&sharedNetwork{stack: empty}).clearNeighbors()
+}
+
 // TestClearSharedNeighbors verifies that a DHCPv4 reload can clear the shared
 // DNS stack's cached client MACs, including when the network is unknown.
 func TestClearSharedNeighbors(t *testing.T) {
