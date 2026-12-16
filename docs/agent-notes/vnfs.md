@@ -203,7 +203,10 @@ default, and a CNAME owns its name alone.
 The `dns_vnfs.forward` flag controls whether
 unknown names go to the `dns_forwarders` rows (IP or IP:port, default port 53). With forwarding
 enabled and no forwarders, the daemon reads `/etc/resolv.conf`; with forwarding disabled, unknown
-names get NXDOMAIN. Local records override forwarding. `activateSharedDNS` forces the shared memif
+names get NXDOMAIN. Local records override forwarding. CNAME answers follow local chains and, when
+forwarding is enabled, resolve an out-of-zone target through the forwarders so recursive clients get
+the complete answer (including authority and additional records); loops return SERVFAIL.
+`activateSharedDNS` forces the shared memif
 even when the network default transport is tap/dedicated, so DNS requires the VNF daemon but no
 per-VNF tap. DHCPv4/DHCPv6 parents can select a DNS VNF on the same network with `dns_vnf_id`,
 `dns_domain`, and `dns_ttl`; the daemon reconciles active lease files into dynamic A/AAAA and PTR

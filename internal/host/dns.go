@@ -23,7 +23,10 @@ import (
 	"github.com/voidstarit/rookery/internal/store"
 )
 
-const dnsListenPort = 53
+const (
+	dnsListenPort         = 53
+	maxDNSCNAMEAnswerHops = 16
+)
 
 type sharedDNS struct {
 	vnfID        int64
@@ -408,7 +411,11 @@ func (h *dnsHandler) ServeDNS(writer dns.ResponseWriter, request *dns.Msg) {
 	records, wildcard := h.lookup(name)
 	if len(records) > 0 {
 		response.Authoritative = true
-		h.answer(response, question, name, records, wildcard)
+		if !h.answer(request, response, question, name, records, wildcard) {
+			h.logResponse(writer, request, response, "servfail")
+			_ = writer.WriteMsg(response)
+			return
+		}
 		h.logResponse(writer, request, response, "local")
 		_ = writer.WriteMsg(response)
 		return
@@ -550,31 +557,100 @@ func (h *dnsHandler) removeDynamicLocked(source string) {
 	}
 }
 
-// answer appends the response records for owner, following a CNAME through
-// local lookups when the query asks for another type. Exact-name and ANY queries
-// return every record whose type matches the question.
-func (h *dnsHandler) answer(response *dns.Msg, question dns.Question, owner string, records []store.DNSRecord, wildcard bool) {
-	var cname *store.DNSRecord
-	for index := range records {
-		if records[index].Type == "CNAME" {
-			cname = &records[index]
-			break
-		}
-	}
-	if cname != nil && question.Qtype != dns.TypeCNAME && question.Qtype != dns.TypeANY {
-		response.Answer = append(response.Answer, dnsRecordRR(*cname, owner, wildcard))
-		targetRecords, targetWildcard := h.lookup(dns.CanonicalName(cname.Value))
-		for _, record := range targetRecords {
-			if recordQType(record.Type) == question.Qtype {
-				response.Answer = append(response.Answer, dnsRecordRR(record, cname.Value, targetWildcard))
+// answer appends the response records for owner. It follows a CNAME chain
+// through local records when the query asks for another type, forwards the
+// canonical target when forwarding is enabled, and stops at a terminal local
+// name or an unforwarded out-of-zone target. It returns false after setting
+// SERVFAIL for a CNAME loop or a failed target-forwarding attempt. Exact-name
+// and ANY queries return every record whose type matches the question.
+func (h *dnsHandler) answer(request, response *dns.Msg, question dns.Question, owner string, records []store.DNSRecord, wildcard bool) bool {
+	if question.Qtype == dns.TypeCNAME || question.Qtype == dns.TypeANY {
+		for _, record := range records {
+			if question.Qtype == dns.TypeANY || recordQType(record.Type) == question.Qtype {
+				response.Answer = append(response.Answer, dnsRecordRR(record, owner, wildcard))
 			}
 		}
-		return
+		return true
 	}
-	for _, record := range records {
-		if question.Qtype == dns.TypeANY || recordQType(record.Type) == question.Qtype {
-			response.Answer = append(response.Answer, dnsRecordRR(record, owner, wildcard))
+
+	currentOwner, currentWildcard := owner, wildcard
+	currentRecords := records
+	seen := map[string]struct{}{dns.CanonicalName(owner): {}}
+	for hop := 0; hop < maxDNSCNAMEAnswerHops; hop++ {
+		cname := findCNAME(currentRecords)
+		if cname == nil {
+			for _, record := range currentRecords {
+				if recordQType(record.Type) == question.Qtype {
+					response.Answer = append(response.Answer, dnsRecordRR(record, currentOwner, currentWildcard))
+				}
+			}
+			return true
 		}
+		response.Answer = append(response.Answer, dnsRecordRR(*cname, currentOwner, currentWildcard))
+		target := dns.CanonicalName(strings.TrimSpace(cname.Value))
+		if _, loop := seen[target]; loop {
+			response.Rcode = dns.RcodeServerFailure
+			return false
+		}
+		seen[target] = struct{}{}
+		targetRecords, targetWildcard := h.lookup(target)
+		if len(targetRecords) > 0 {
+			currentOwner, currentWildcard = target, targetWildcard
+			currentRecords = targetRecords
+			continue
+		}
+		if !h.forward {
+			return true
+		}
+		forwarded, err := h.forwardTarget(request, target, question.Qtype)
+		if err != nil || forwarded == nil {
+			response.Rcode = dns.RcodeServerFailure
+			return false
+		}
+		mergeForwardedResponse(response, forwarded)
+		return true
+	}
+	response.Rcode = dns.RcodeServerFailure
+	return false
+}
+
+// findCNAME returns the first CNAME record in records, or nil when none is
+// present.
+func findCNAME(records []store.DNSRecord) *store.DNSRecord {
+	for index := range records {
+		if records[index].Type == "CNAME" {
+			return &records[index]
+		}
+	}
+	return nil
+}
+
+// forwardTarget asks the configured forwarders to resolve a local CNAME's
+// canonical target for qtype, preserving the client's CD flag and EDNS options.
+func (h *dnsHandler) forwardTarget(request *dns.Msg, target string, qtype uint16) (*dns.Msg, error) {
+	query := new(dns.Msg)
+	query.SetQuestion(target, qtype)
+	query.RecursionDesired = true
+	query.CheckingDisabled = request.CheckingDisabled
+	if opt := request.IsEdns0(); opt != nil {
+		query.SetEdns0(opt.UDPSize(), opt.Do())
+	}
+	return h.forwardQuery(query)
+}
+
+// mergeForwardedResponse appends a forwarded target answer, authority records,
+// and non-OPT additional records to response, adopting its non-success rcode.
+func mergeForwardedResponse(response, forwarded *dns.Msg) {
+	response.Answer = append(response.Answer, forwarded.Answer...)
+	response.Ns = append(response.Ns, forwarded.Ns...)
+	for _, rr := range forwarded.Extra {
+		if rr.Header().Rrtype == dns.TypeOPT {
+			continue
+		}
+		response.Extra = append(response.Extra, rr)
+	}
+	if forwarded.Rcode != dns.RcodeSuccess {
+		response.Rcode = forwarded.Rcode
 	}
 }
 

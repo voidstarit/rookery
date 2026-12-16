@@ -247,8 +247,10 @@ such as `*.lab1.test`. Set **Forward names without a local record** to send
 other queries to the configured upstream servers (IP or IP:port), or disable it
 to answer unknown names with NXDOMAIN. If forwarding is enabled without
 upstreams, the daemon uses `/etc/resolv.conf`. Local records always take
-precedence. Point DHCP clients at the `.2` service address through the DHCP
-VNF's DNS field.
+precedence. CNAME answers include local chain targets and, when forwarding is
+enabled, resolve out-of-zone targets through the upstreams so recursive clients
+receive complete answers. Point DHCP clients at the `.2` service address through
+the DHCP VNF's DNS field.
 
 A DHCPv4 or DHCPv6 VNF can register its active leases in a DNS VNF on the same
 network. Set the DHCP parent's `dns_vnf_id` to the DNS VNF id, `dns_domain` to
