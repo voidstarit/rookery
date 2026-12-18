@@ -182,6 +182,13 @@ type Server struct {
 	lightvmCoordinator *lightvm.StartCoordinator
 	lightVMStartCtx    context.Context
 
+	autostartConfigured bool
+	autostartBatchSize  int
+	autostartBatchDelay time.Duration
+	autostartStateMu    sync.Mutex
+	autostartRunning    bool
+	autostartPending    bool
+
 	// resourceMu serializes host provisioning (disks, bridge domains, vhost
 	// interfaces) with VM attachment so resources cannot be removed mid-operation.
 	resourceMu sync.Mutex
