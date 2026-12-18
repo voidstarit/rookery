@@ -103,7 +103,9 @@ page at `/monitor.html?kind=lightvm&id=<uuid>`. The response exposes `disk_ids`/
 attachment order, `run_state` (`running`, `paused`, or `paused (io-error)`), `console_socket` for
 the first console, and a `consoles` list with each port's `id`, `name`, `port_name`, and `socket`
 while running; status/desired_state reconcile and desired-running LightVMs autostart on API startup
-and after VPP restarts, except ephemeral definitions (migration `0060_lightvm_ephemeral.sql`):
+and after VPP restarts (sharing the VM/LightVM autostart batch budget, default 5 per batch
+and 30s between batches; see `compute.md`), except ephemeral definitions (migration
+`0060_lightvm_ephemeral.sql`):
 `ephemeral` adds `-no-reboot` to QEMU and `panic=-1` to the kernel command line (unless the caller
 set `panic=`), the API reaper in `internal/api/lightvm_ephemeral.go` stops QEMU, virtiofsd, the
 attempt container, config drive, and console sockets when the guest exits, deletes the LightVM

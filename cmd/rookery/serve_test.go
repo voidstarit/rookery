@@ -6,6 +6,28 @@ import (
 	"testing"
 )
 
+func TestServeRejectsInvalidAutostartBudget(t *testing.T) {
+	t.Setenv("ROOKERY_CONFIG", "")
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "zero batch size", args: []string{"-autostart-batch-size", "0"}, want: "-autostart-batch-size"},
+		{name: "non-numeric batch size", args: []string{"-autostart-batch-size", "many"}, want: "-autostart-batch-size"},
+		{name: "negative batch delay", args: []string{"-autostart-batch-delay", "-1s"}, want: "-autostart-batch-delay"},
+		{name: "invalid batch delay", args: []string{"-autostart-batch-delay", "soon"}, want: "-autostart-batch-delay"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := runServe(test.args)
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("error = %v, want %q", err, test.want)
+			}
+		})
+	}
+}
+
 func TestServeRejectsInvalidPKIMode(t *testing.T) {
 	t.Setenv("ROOKERY_CONFIG", "")
 	root := t.TempDir()

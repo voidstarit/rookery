@@ -59,8 +59,9 @@ func (s *Server) RunInfrastructureReconciler(ctx context.Context) {
 }
 
 // reconcileInfrastructure rebuilds every VPP-backed resource in dependency
-// order, then applies VM and LightVM autostart, joining the error from each
-// stage so one failure does not skip the rest.
+// order, joining the error from each stage so one failure does not skip the
+// rest. The watcher triggers autostart separately after a successful pass so
+// paced workload starts cannot block VPP rebuilds.
 func (s *Server) reconcileInfrastructure(ctx context.Context) error {
 	var errs []error
 	if err := s.ReconcileNetworks(ctx); err != nil {
@@ -99,8 +100,6 @@ func (s *Server) reconcileInfrastructure(ctx context.Context) error {
 	if err := s.ReconcileVPPInterfaceRouteTables(ctx); err != nil {
 		errs = append(errs, err)
 	}
-	s.autostartVMs(ctx)
-	s.autostartLightVMs(ctx)
 	return errors.Join(errs...)
 }
 
@@ -123,48 +122,83 @@ func (s *Server) startVM(ctx context.Context, vm store.VM) error {
 }
 
 // autostartVMs starts every VM whose desired state is running, repairs stored
-// statuses for live VMs, and marks failed starts as error. It holds the run
-// mutex and skips VMs without a disk.
-func (s *Server) autostartVMs(ctx context.Context) {
+// statuses for live VMs, and marks failed starts as error. Starts consume the
+// shared autostart pacer and hold the run mutex only for the individual VM
+// operation so pacing pauses do not block lifecycle requests. VMs without a
+// disk are skipped.
+func (s *Server) autostartVMs(ctx context.Context, pacer *autostartPacer) {
 	if s.vms == nil {
 		return
 	}
-	s.runMu.Lock()
-	defer s.runMu.Unlock()
 	vms, err := s.store.ListVMs(ctx)
 	if err != nil {
 		s.logger.Warn().Err(err).Msg("could not list VMs for auto-start")
 		return
 	}
 	for _, vm := range vms {
+		if ctx.Err() != nil {
+			return
+		}
 		if vm.DesiredState != store.DesiredRunning {
 			continue
 		}
 		if s.vms.Running(vm.ID) {
-			if vm.Status != store.StatusRunning {
-				if _, err := s.store.SetVMStatus(ctx, vm.ID, store.StatusRunning); err != nil {
-					s.logger.Warn().Err(err).Str("vm_id", vm.ID).Msg("could not repair auto-start VM status")
-				}
-			}
+			s.runMu.Lock()
+			s.autostartVM(ctx, vm.ID)
+			s.runMu.Unlock()
 			continue
 		}
 		if len(vm.Disks) == 0 && vm.Disk == nil {
 			s.logger.Warn().Str("vm_id", vm.ID).Str("vm", vm.Name).Msg("cannot auto-start VM without a disk")
 			continue
 		}
-		if err := s.startVM(ctx, vm); err != nil {
-			s.logger.Error().Err(err).Str("vm_id", vm.ID).Str("vm", vm.Name).Msg("could not auto-start VM")
-			if _, statusErr := s.store.SetVMStatus(ctx, vm.ID, store.StatusError); statusErr != nil {
-				s.logger.Warn().Err(statusErr).Str("vm_id", vm.ID).Msg("could not mark VM as failed")
-			}
-			continue
+		if !pacer.wait(ctx) {
+			return
 		}
-		if _, err := s.store.SetVMStatus(ctx, vm.ID, store.StatusRunning); err != nil {
-			s.logger.Warn().Err(err).Str("vm_id", vm.ID).Msg("could not update auto-started VM status")
-			continue
-		}
-		s.logger.Info().Str("vm_id", vm.ID).Str("vm", vm.Name).Msg("VM auto-started from desired state")
+		s.runMu.Lock()
+		s.autostartVM(ctx, vm.ID)
+		s.runMu.Unlock()
 	}
+}
+
+// autostartVM reloads and starts one desired-running VM while runMu is held,
+// repairing an already-running VM's status and recording start failures.
+func (s *Server) autostartVM(ctx context.Context, id string) {
+	current, err := s.store.GetVM(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return
+	}
+	if err != nil {
+		s.logger.Warn().Err(err).Str("vm_id", id).Msg("could not reload VM for auto-start")
+		return
+	}
+	if current.DesiredState != store.DesiredRunning {
+		return
+	}
+	if s.vms.Running(current.ID) {
+		if current.Status != store.StatusRunning {
+			if _, err := s.store.SetVMStatus(ctx, current.ID, store.StatusRunning); err != nil {
+				s.logger.Warn().Err(err).Str("vm_id", current.ID).Msg("could not repair auto-start VM status")
+			}
+		}
+		return
+	}
+	if len(current.Disks) == 0 && current.Disk == nil {
+		s.logger.Warn().Str("vm_id", current.ID).Str("vm", current.Name).Msg("cannot auto-start VM without a disk")
+		return
+	}
+	if err := s.startVM(ctx, current); err != nil {
+		s.logger.Error().Err(err).Str("vm_id", current.ID).Str("vm", current.Name).Msg("could not auto-start VM")
+		if _, statusErr := s.store.SetVMStatus(ctx, current.ID, store.StatusError); statusErr != nil {
+			s.logger.Warn().Err(statusErr).Str("vm_id", current.ID).Msg("could not mark VM as failed")
+		}
+		return
+	}
+	if _, err := s.store.SetVMStatus(ctx, current.ID, store.StatusRunning); err != nil {
+		s.logger.Warn().Err(err).Str("vm_id", current.ID).Msg("could not update auto-started VM status")
+		return
+	}
+	s.logger.Info().Str("vm_id", current.ID).Str("vm", current.Name).Msg("VM auto-started from desired state")
 }
 
 // reconcileVMStatuses aligns stored VM status with live QEMU processes. It
@@ -260,9 +294,16 @@ func (s *Server) reconcileLightVMStatuses(ctx context.Context) error {
 }
 
 // autostartLightVMs applies the persisted desired power state after an API
-// restart or host reboot. It runs after VPP resources are reconciled so
-// attached vhost-user sockets exist before QEMU launches.
+// restart or host reboot with the server's configured autostart budget.
 func (s *Server) autostartLightVMs(ctx context.Context) {
+	batchSize, delay := s.autostartBudget()
+	s.autostartLightVMsWithPacer(ctx, newAutostartPacer(batchSize, delay))
+}
+
+// autostartLightVMsWithPacer applies the persisted desired power state,
+// consuming pacer for each LightVM launch. Already-running LightVMs only
+// repair their status and do not consume budget.
+func (s *Server) autostartLightVMsWithPacer(ctx context.Context, pacer *autostartPacer) {
 	if s.lightvms == nil {
 		return
 	}
@@ -272,6 +313,9 @@ func (s *Server) autostartLightVMs(ctx context.Context) {
 		return
 	}
 	for _, vm := range vms {
+		if ctx.Err() != nil {
+			return
+		}
 		if vm.DesiredState != store.DesiredRunning {
 			continue
 		}
@@ -286,6 +330,9 @@ func (s *Server) autostartLightVMs(ctx context.Context) {
 					Msg("could not terminate ephemeral LightVM during auto-start reconciliation")
 			}
 			continue
+		}
+		if !s.lightvms.RunningLightVM(vm.ID) && !pacer.wait(ctx) {
+			return
 		}
 		s.startAutostartLightVM(ctx, vm)
 	}
@@ -500,7 +547,7 @@ func (s *Server) watchVPP(ctx context.Context, initiallyDirty bool) {
 		reconcileErr = nil
 		workCtx, workCancel := context.WithTimeout(ctx, 2*time.Minute)
 		reconcileCancel = workCancel
-		go func(done chan struct{}, reset bool, runCtx context.Context) {
+		go func(done chan struct{}, reset bool, runCtx, autostartCtx context.Context) {
 			defer close(done)
 			if err := s.waitForVPPReady(runCtx, 15*time.Second); err != nil {
 				reconcileErr = err
@@ -510,7 +557,10 @@ func (s *Server) watchVPP(ctx context.Context, initiallyDirty bool) {
 				s.resetRuntimeForVPPRestart(runCtx)
 			}
 			reconcileErr = s.reconcileInfrastructureWithRetries(runCtx)
-		}(reconcileDone, doReset, workCtx)
+			if reconcileErr == nil {
+				s.triggerAutostart(autostartCtx)
+			}
+		}(reconcileDone, doReset, workCtx, ctx)
 	}
 }
 
