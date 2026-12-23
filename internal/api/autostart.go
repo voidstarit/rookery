@@ -56,9 +56,6 @@ func (p *autostartPacer) wait(ctx context.Context) bool {
 		}
 		p.started = 0
 	}
-	if ctx.Err() != nil {
-		return false
-	}
 	p.started++
 	return true
 }

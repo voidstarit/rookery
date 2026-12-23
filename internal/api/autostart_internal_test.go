@@ -113,8 +113,11 @@ func TestAutostartBudgetDefaults(t *testing.T) {
 func TestAutostartPacerWaitsBetweenBatches(t *testing.T) {
 	ctx := context.Background()
 	pacer := newAutostartPacer(2, 30*time.Millisecond)
-	if !pacer.wait(ctx) || !pacer.wait(ctx) {
-		t.Fatal("first batch did not admit two starts")
+	if !pacer.wait(ctx) {
+		t.Fatal("first batch did not admit the first start")
+	}
+	if !pacer.wait(ctx) {
+		t.Fatal("first batch did not admit the second start")
 	}
 	start := time.Now()
 	if !pacer.wait(ctx) {
@@ -141,6 +144,89 @@ func TestAutostartPacerCanceledDuringDelay(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("pacer canceled slowly: %s", elapsed)
+	}
+}
+
+func TestAutostartPacerFallbacksAndCanceledContext(t *testing.T) {
+	pacer := newAutostartPacer(0, -time.Second)
+	if pacer.batchSize != DefaultAutostartBatchSize || pacer.delay != 0 {
+		t.Fatalf("fallback pacer = %d/%s, want defaults", pacer.batchSize, pacer.delay)
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if pacer.wait(canceled) {
+		t.Fatal("pacer admitted a start with a canceled context")
+	}
+	var nilPacer *autostartPacer
+	if !nilPacer.wait(context.Background()) {
+		t.Fatal("nil pacer rejected a start")
+	}
+
+	var server Server
+	server.triggerAutostart(canceled)
+	server.autostartStateMu.Lock()
+	running := server.autostartRunning
+	server.autostartStateMu.Unlock()
+	if running {
+		t.Fatal("canceled trigger started an autostart pass")
+	}
+}
+
+type failingAutostartVMStub struct {
+	autostartVMStub
+	err error
+}
+
+func (f *failingAutostartVMStub) Start(context.Context, store.VM) error {
+	return f.err
+}
+
+func TestAutostartVMEdgeCases(t *testing.T) {
+	ctx := context.Background()
+	st := openAutostartStore(t)
+	controller := &autostartVMStub{running: map[string]bool{}}
+	server := &Server{store: st, vms: controller, logger: zerolog.Nop()}
+
+	server.autostartVM(ctx, "missing")
+
+	disk, err := st.CreateDisk(ctx, store.Disk{
+		Name: "edge-disk", SizeGB: 1, VG: "vg0", ThinPool: "pool",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped, err := st.CreateVM(ctx, store.VM{
+		Name: "stopped", VCPUs: 1, MemoryMB: 128, DiskIDs: []int64{disk.ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.autostartVM(ctx, stopped.ID)
+
+	repair := createAutostartVM(t, st, "repair-vm")
+	controller.running[repair.ID] = true
+	server.autostartVM(ctx, repair.ID)
+	repaired, err := st.GetVM(ctx, repair.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repaired.Status != store.StatusRunning {
+		t.Fatalf("repaired status = %q, want running", repaired.Status)
+	}
+
+	failing := &failingAutostartVMStub{
+		autostartVMStub: autostartVMStub{running: map[string]bool{}},
+		err:             errors.New("start failed"),
+	}
+	server.vms = failing
+	failingVM := createAutostartVM(t, st, "failing-vm")
+	server.autostartVM(ctx, failingVM.ID)
+	current, err := st.GetVM(ctx, failingVM.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Status != store.StatusError {
+		t.Fatalf("failed start status = %q, want error", current.Status)
 	}
 }
 
@@ -252,5 +338,21 @@ func TestAutostartBudgetCancelStopsRemainingVMs(t *testing.T) {
 	}
 	if elapsed > time.Second {
 		t.Fatalf("canceled autostart took %s", elapsed)
+	}
+}
+
+func TestAutostartBudgetCancelStopsRemainingLightVMs(t *testing.T) {
+	st := openAutostartStore(t)
+	lightController := &reconcileLightVMController{running: map[string]bool{}}
+	server := &Server{store: st, lightvms: lightController, logger: zerolog.Nop()}
+	createAutostartLightVM(t, st, "lightvm-a")
+	createAutostartLightVM(t, st, "lightvm-b")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	server.autostartLightVMsWithPacer(ctx, newAutostartPacer(1, time.Hour))
+
+	if lightController.started != 1 {
+		t.Fatalf("started LightVMs = %d, want 1", lightController.started)
 	}
 }
