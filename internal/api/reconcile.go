@@ -7,6 +7,9 @@ import (
 	"os"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/voidstarit/rookery/internal/lightvm"
 	"github.com/voidstarit/rookery/internal/qemu"
 	"github.com/voidstarit/rookery/internal/store"
@@ -55,6 +58,10 @@ func (s *Server) RunInfrastructureReconciler(ctx context.Context) {
 	s.watchVPP(ctx, true)
 }
 
+// reconcileInfrastructure rebuilds every VPP-backed resource in dependency
+// order, joining the error from each stage so one failure does not skip the
+// rest. The watcher triggers autostart separately after a successful pass so
+// paced workload starts cannot block VPP rebuilds.
 func (s *Server) reconcileInfrastructure(ctx context.Context) error {
 	var vppErrs []error
 	var otherErrs []error
@@ -94,8 +101,6 @@ func (s *Server) reconcileInfrastructure(ctx context.Context) error {
 	if err := s.reconcileVNFBindings(ctx); err != nil {
 		otherErrs = append(otherErrs, err)
 	}
-	s.autostartVMs(ctx)
-	s.autostartLightVMs(ctx)
 	if err := errors.Join(vppErrs...); err != nil {
 		s.fleetReady.Store(false)
 		s.fleetEpoch.Store(0)
@@ -106,10 +111,8 @@ func (s *Server) reconcileInfrastructure(ctx context.Context) error {
 	return errors.Join(otherErrs...)
 }
 
-// autostartVMs applies the persisted desired power state after an API restart
-// or a host reboot. VMs the user started come back even when QEMU died with
-// the host; VMs the user stopped stay down. It runs after the VPP resources are
-// reconciled so attached vhost-user sockets exist before QEMU launches.
+// startVM starts one VM, preparing remote disk attachments through the
+// configured start planner when available and otherwise starting directly.
 func (s *Server) startVM(ctx context.Context, vm store.VM) error {
 	if s.startPlanner != nil {
 		plan, err := s.startPlanner.Plan(ctx, vm)
@@ -126,46 +129,84 @@ func (s *Server) startVM(ctx context.Context, vm store.VM) error {
 	return s.vms.Start(ctx, vm)
 }
 
-func (s *Server) autostartVMs(ctx context.Context) {
+// autostartVMs starts every VM whose desired state is running, repairs stored
+// statuses for live VMs, and marks failed starts as error. Starts consume the
+// shared autostart pacer and hold the run mutex only for the individual VM
+// operation so pacing pauses do not block lifecycle requests. VMs without a
+// disk are skipped.
+func (s *Server) autostartVMs(ctx context.Context, pacer *autostartPacer) {
 	if s.vms == nil {
 		return
 	}
-	s.runMu.Lock()
-	defer s.runMu.Unlock()
 	vms, err := s.store.ListVMs(ctx)
 	if err != nil {
 		s.logger.Warn().Err(err).Msg("could not list VMs for auto-start")
 		return
 	}
 	for _, vm := range vms {
+		if ctx.Err() != nil {
+			return
+		}
 		if vm.DesiredState != store.DesiredRunning {
 			continue
 		}
 		if s.vms.Running(vm.ID) {
-			if vm.Status != store.StatusRunning {
-				if _, err := s.store.SetVMStatus(ctx, vm.ID, store.StatusRunning); err != nil {
-					s.logger.Warn().Err(err).Str("vm_id", vm.ID).Msg("could not repair auto-start VM status")
-				}
-			}
+			s.runMu.Lock()
+			s.autostartVM(ctx, vm.ID)
+			s.runMu.Unlock()
 			continue
 		}
 		if len(vm.Disks) == 0 && vm.Disk == nil {
 			s.logger.Warn().Str("vm_id", vm.ID).Str("vm", vm.Name).Msg("cannot auto-start VM without a disk")
 			continue
 		}
-		if err := s.startVM(ctx, vm); err != nil {
-			s.logger.Error().Err(err).Str("vm_id", vm.ID).Str("vm", vm.Name).Msg("could not auto-start VM")
-			if _, statusErr := s.store.SetVMStatus(ctx, vm.ID, store.StatusError); statusErr != nil {
-				s.logger.Warn().Err(statusErr).Str("vm_id", vm.ID).Msg("could not mark VM as failed")
-			}
-			continue
+		if !pacer.wait(ctx) {
+			return
 		}
-		if _, err := s.store.SetVMStatus(ctx, vm.ID, store.StatusRunning); err != nil {
-			s.logger.Warn().Err(err).Str("vm_id", vm.ID).Msg("could not update auto-started VM status")
-			continue
-		}
-		s.logger.Info().Str("vm_id", vm.ID).Str("vm", vm.Name).Msg("VM auto-started from desired state")
+		s.runMu.Lock()
+		s.autostartVM(ctx, vm.ID)
+		s.runMu.Unlock()
 	}
+}
+
+// autostartVM reloads and starts one desired-running VM while runMu is held,
+// repairing an already-running VM's status and recording start failures.
+func (s *Server) autostartVM(ctx context.Context, id string) {
+	current, err := s.store.GetVM(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return
+	}
+	if err != nil {
+		s.logger.Warn().Err(err).Str("vm_id", id).Msg("could not reload VM for auto-start")
+		return
+	}
+	if current.DesiredState != store.DesiredRunning {
+		return
+	}
+	if s.vms.Running(current.ID) {
+		if current.Status != store.StatusRunning {
+			if _, err := s.store.SetVMStatus(ctx, current.ID, store.StatusRunning); err != nil {
+				s.logger.Warn().Err(err).Str("vm_id", current.ID).Msg("could not repair auto-start VM status")
+			}
+		}
+		return
+	}
+	if len(current.Disks) == 0 && current.Disk == nil {
+		s.logger.Warn().Str("vm_id", current.ID).Str("vm", current.Name).Msg("cannot auto-start VM without a disk")
+		return
+	}
+	if err := s.startVM(ctx, current); err != nil {
+		s.logger.Error().Err(err).Str("vm_id", current.ID).Str("vm", current.Name).Msg("could not auto-start VM")
+		if _, statusErr := s.store.SetVMStatus(ctx, current.ID, store.StatusError); statusErr != nil {
+			s.logger.Warn().Err(statusErr).Str("vm_id", current.ID).Msg("could not mark VM as failed")
+		}
+		return
+	}
+	if _, err := s.store.SetVMStatus(ctx, current.ID, store.StatusRunning); err != nil {
+		s.logger.Warn().Err(err).Str("vm_id", current.ID).Msg("could not update auto-started VM status")
+		return
+	}
+	s.logger.Info().Str("vm_id", current.ID).Str("vm", current.Name).Msg("VM auto-started from desired state")
 }
 
 // reconcileVMStatuses aligns stored VM status with live QEMU processes. It
@@ -266,9 +307,16 @@ func (s *Server) reconcileLightVMStatuses(ctx context.Context) error {
 }
 
 // autostartLightVMs applies the persisted desired power state after an API
-// restart or host reboot. It runs after VPP resources are reconciled so
-// attached vhost-user sockets exist before QEMU launches.
+// restart or host reboot with the server's configured autostart budget.
 func (s *Server) autostartLightVMs(ctx context.Context) {
+	batchSize, delay := s.autostartBudget()
+	s.autostartLightVMsWithPacer(ctx, newAutostartPacer(batchSize, delay))
+}
+
+// autostartLightVMsWithPacer applies the persisted desired power state,
+// consuming pacer for each LightVM launch. Already-running LightVMs only
+// repair their status and do not consume budget.
+func (s *Server) autostartLightVMsWithPacer(ctx context.Context, pacer *autostartPacer) {
 	if s.lightvms == nil {
 		return
 	}
@@ -278,6 +326,9 @@ func (s *Server) autostartLightVMs(ctx context.Context) {
 		return
 	}
 	for _, vm := range vms {
+		if ctx.Err() != nil {
+			return
+		}
 		if vm.GroupMemberID != nil {
 			continue
 		}
@@ -296,10 +347,17 @@ func (s *Server) autostartLightVMs(ctx context.Context) {
 			}
 			continue
 		}
+		if !s.lightvms.RunningLightVM(vm.ID) && !pacer.wait(ctx) {
+			return
+		}
 		s.startAutostartLightVM(ctx, vm)
 	}
 }
 
+// startAutostartLightVM starts one desired-running LightVM under the start
+// coordinator, rechecking the device limit, lifecycle generation, and desired
+// state before launch. Failures mark the record as error and release prepared
+// files unless QEMU could not be stopped.
 func (s *Server) startAutostartLightVM(ctx context.Context, vm store.LightVM) {
 	if s.lightvms.RunningLightVM(vm.ID) {
 		if vm.Status != store.StatusRunning {
@@ -379,6 +437,9 @@ func (s *Server) startAutostartLightVM(ctx context.Context, vm store.LightVM) {
 	s.logger.Info().Str("lightvm_id", current.ID).Str("lightvm", current.Name).Msg("LightVM auto-started from desired state")
 }
 
+// reconcileInfrastructureWithRetries retries a failed reconciliation up to
+// three times with five-second pauses, returning the last error or ctx.Err when
+// the context is canceled while waiting.
 func (s *Server) reconcileInfrastructureWithRetries(ctx context.Context) error {
 	var lastErr error
 	for attempt := 1; attempt <= 3; attempt++ {
@@ -492,6 +553,7 @@ func (s *Server) watchVPP(ctx context.Context, initiallyDirty bool) {
 		if reconnected {
 			go s.runVPPStartupScript()
 		}
+		s.startPendingVNFResync(ctx)
 
 		if !pendingReconcile || !healthy || reconcileDone != nil {
 			continue
@@ -505,7 +567,7 @@ func (s *Server) watchVPP(ctx context.Context, initiallyDirty bool) {
 		reconcileErr = nil
 		workCtx, workCancel := context.WithTimeout(ctx, 2*time.Minute)
 		reconcileCancel = workCancel
-		go func(done chan struct{}, reset bool, runCtx context.Context) {
+		go func(done chan struct{}, reset bool, runCtx, autostartCtx context.Context) {
 			defer close(done)
 			if err := s.waitForVPPReady(runCtx, 15*time.Second); err != nil {
 				reconcileErr = err
@@ -515,10 +577,15 @@ func (s *Server) watchVPP(ctx context.Context, initiallyDirty bool) {
 				s.resetRuntimeForVPPRestart(runCtx)
 			}
 			reconcileErr = s.reconcileInfrastructureWithRetries(runCtx)
-		}(reconcileDone, doReset, workCtx)
+			if reconcileErr == nil {
+				s.triggerAutostart(autostartCtx)
+			}
+		}(reconcileDone, doReset, workCtx, ctx)
 	}
 }
 
+// waitForVPPReady polls readiness every 200ms until VPP reports ready, the
+// timeout expires, or ctx is canceled.
 func (s *Server) waitForVPPReady(ctx context.Context, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for {
@@ -536,6 +603,9 @@ func (s *Server) waitForVPPReady(ctx context.Context, timeout time.Duration) err
 	}
 }
 
+// resetRuntimeForVPPRestart clears the tracked NAT44 running set and asks the
+// VNF manager to drop runtimes whose VPP state is gone. It holds resourceMu so
+// no provisioning overlaps the reset.
 func (s *Server) resetRuntimeForVPPRestart(ctx context.Context) {
 	s.resourceMu.Lock()
 	defer s.resourceMu.Unlock()
@@ -677,7 +747,7 @@ func (s *Server) ReconcileHostInterfaces(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// ReconcileNAT44s restores enabled NAT44 VNFs and their BVI/outside state.// ReconcileNAT44s restores enabled NAT44 VNFs and their BVI/outside state.
+// ReconcileNAT44s restores enabled NAT44 VNFs and their BVI/outside state.
 func (s *Server) ReconcileNAT44s(ctx context.Context) error {
 	if s.nat == nil {
 		return nil
@@ -701,6 +771,9 @@ func (s *Server) ReconcileNAT44s(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// reconcileNAT44 reactivates one enabled NAT44 VNF under resourceMu after
+// reloading it, so a concurrent disable or delete is respected. Missing VNFs
+// and VNFs that are already running are left alone.
 func (s *Server) reconcileNAT44(ctx context.Context, vnf store.VNF) error {
 	s.resourceMu.Lock()
 	defer s.resourceMu.Unlock()
@@ -723,6 +796,117 @@ func (s *Server) reconcileNAT44(ctx context.Context, vnf store.VNF) error {
 		Str("network", activated.NetworkName).
 		Msg("NAT44 activated during startup reconciliation")
 	return nil
+}
+
+// startPendingVNFResync launches at most one bounded resync pass. The VPP
+// watcher calls it every tick; a hung daemon cannot block the watcher because
+// the pass runs in its own goroutine with a timeout.
+func (s *Server) startPendingVNFResync(ctx context.Context) {
+	s.pendingVNFMu.Lock()
+	queued := len(s.pendingVNFResync) > 0
+	s.pendingVNFMu.Unlock()
+	if !queued {
+		return
+	}
+	s.resyncMu.Lock()
+	if s.resyncing {
+		s.resyncMu.Unlock()
+		return
+	}
+	s.resyncing = true
+	s.resyncMu.Unlock()
+	go func() {
+		defer func() {
+			s.resyncMu.Lock()
+			s.resyncing = false
+			s.resyncMu.Unlock()
+		}()
+		resyncCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		if err := s.ResyncPendingVNFs(resyncCtx); err != nil {
+			s.logger.Debug().Err(err).Msg("VNF resync after daemon reconnect failed; will retry")
+		}
+	}()
+}
+
+// QueueVNFResync records a committed child write whose runtime could not be
+// updated because the daemon was unreachable. The reconciler retries it once
+// the daemon is reachable again.
+func (s *Server) QueueVNFResync(vnf store.VNF) {
+	if vnf.ID <= 0 {
+		return
+	}
+	s.pendingVNFMu.Lock()
+	if s.pendingVNFResync == nil {
+		s.pendingVNFResync = make(map[int64]struct{})
+	}
+	s.pendingVNFResync[vnf.ID] = struct{}{}
+	s.pendingVNFMu.Unlock()
+}
+
+// ResyncPendingVNFs reloads enabled VNFs whose last in-place update could not
+// reach the daemon. It is safe to call periodically: entries are removed after
+// a successful reload, a delete, or a disable, and failures remain queued.
+func (s *Server) ResyncPendingVNFs(ctx context.Context) error {
+	if s.vnfs == nil || s.store == nil {
+		return nil
+	}
+	s.pendingVNFMu.Lock()
+	ids := make([]int64, 0, len(s.pendingVNFResync))
+	for id := range s.pendingVNFResync {
+		ids = append(ids, id)
+	}
+	s.pendingVNFMu.Unlock()
+	var errs []error
+	for _, id := range ids {
+		// Read, reload, and dequeue under resourceMu: a concurrent child or
+		// parent write must not commit a newer config between this read and the
+		// reload, or the stale snapshot would overwrite the newer runtime spec.
+		s.resourceMu.Lock()
+		vnf, err := s.store.GetVNF(ctx, id)
+		if errors.Is(err, store.ErrVNFNotFound) {
+			s.clearPendingVNFResync(id)
+			s.resourceMu.Unlock()
+			continue
+		}
+		if err != nil {
+			s.resourceMu.Unlock()
+			errs = append(errs, fmt.Errorf("VNF %d: %w", id, err))
+			continue
+		}
+		if !vnf.Enabled {
+			s.clearPendingVNFResync(id)
+			s.resourceMu.Unlock()
+			continue
+		}
+		reloadErr := s.vnfs.ReloadVNF(ctx, vnf)
+		if reloadErr == nil {
+			s.clearPendingVNFResync(id)
+			s.resourceMu.Unlock()
+			s.logger.Info().Int64("vnf_id", id).Str("type", vnf.Type).Msg("VNF resynced after the daemon became reachable")
+			continue
+		}
+		s.resourceMu.Unlock()
+		// A restarted daemon may have no desired spec at all; a reload then
+		// returns NotFound forever. Re-ensure that VNF instead of retrying the
+		// reload. Keep the queue entry: the next pass reloads the now-managed
+		// runtime and clears it under the lock. Transient failures stay queued.
+		if status.Code(reloadErr) != codes.NotFound {
+			errs = append(errs, fmt.Errorf("VNF %s: %w", vnf.Name, reloadErr))
+			continue
+		}
+		if reconcileErr := s.reconcileVNF(ctx, vnf, true); reconcileErr != nil {
+			errs = append(errs, fmt.Errorf("VNF %s: reload: %v; re-ensure: %w", vnf.Name, reloadErr, reconcileErr))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// clearPendingVNFResync removes one queued resync.
+func (s *Server) clearPendingVNFResync(id int64) {
+	s.pendingVNFMu.Lock()
+	delete(s.pendingVNFResync, id)
+	s.pendingVNFMu.Unlock()
 }
 
 // ReconcileVNFs starts every enabled VNF that is not currently running.
@@ -773,7 +957,7 @@ func (s *Server) reconcileVNFBindings(ctx context.Context) error {
 	}
 	var errs []error
 	for _, vnf := range vnfs {
-		if !vnf.Enabled || vnf.Type == store.VNFTypeNAT44 || !s.vnfs.Running(ctx, vnf.ID) {
+		if !vnf.Enabled || vnf.Type == store.VNFTypeNAT44 || !s.vnfs.Running(ctx, vnf) {
 			continue
 		}
 		network, err := s.store.GetNetwork(ctx, vnf.NetworkID)
@@ -798,6 +982,10 @@ func (s *Server) reconcileVNFBindings(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// reconcileVNF ensures one enabled VNF is running under resourceMu, reloading
+// it, repairing or migrating legacy tap/memif runtimes, and starting or
+// recreating it as needed. Existing runtimes are only re-synced when
+// ensureRunning is set.
 func (s *Server) reconcileVNF(ctx context.Context, vnf store.VNF, ensureRunning bool) error {
 	s.resourceMu.Lock()
 	defer s.resourceMu.Unlock()
@@ -815,7 +1003,7 @@ func (s *Server) reconcileVNF(ctx context.Context, vnf store.VNF, ensureRunning 
 	if !vnf.Enabled {
 		return nil
 	}
-	if s.vnfs.Running(ctx, vnf.ID) {
+	if s.vnfs.Running(ctx, vnf) {
 		if !ensureRunning {
 			return nil
 		}
@@ -854,7 +1042,7 @@ func (s *Server) reconcileVNF(ctx context.Context, vnf store.VNF, ensureRunning 
 		vnf.TapHostName = ""
 		vnf.MemifSwIfIndex = 0
 		vnf.MemifSocket = ""
-		if _, err := s.store.UpdateVNF(ctx, vnf.ID, vnf); err != nil {
+		if _, err := s.store.UpdateVNFIdentity(ctx, vnf); err != nil {
 			return fmt.Errorf("clear tap-era VNF runtime: %w", err)
 		}
 		activated, err := s.activateVNF(ctx, vnf)
@@ -891,7 +1079,7 @@ func (s *Server) reconcileVNF(ctx context.Context, vnf store.VNF, ensureRunning 
 		vnf.MemifSocket = ""
 		vnf.TapSwIfIndex = 0
 		vnf.TapHostName = ""
-		if _, err := s.store.UpdateVNF(ctx, vnf.ID, vnf); err != nil {
+		if _, err := s.store.UpdateVNFIdentity(ctx, vnf); err != nil {
 			return fmt.Errorf("clear stale VNF memif: %w", err)
 		}
 	}
@@ -918,7 +1106,7 @@ func (s *Server) reconcileVNF(ctx context.Context, vnf store.VNF, ensureRunning 
 		}
 		vnf.TapSwIfIndex = 0
 		vnf.TapHostName = ""
-		if _, err := s.store.UpdateVNF(ctx, vnf.ID, vnf); err != nil {
+		if _, err := s.store.UpdateVNFIdentity(ctx, vnf); err != nil {
 			return fmt.Errorf("clear stale VNF tap: %w", err)
 		}
 	}

@@ -62,6 +62,7 @@ type managedVNF struct {
 	bgp       *bgpInstance
 	bgpMemif  *bgpMemifRuntime
 	shared    *sharedNetwork
+	hostIf    string
 	networkID int64
 	done      chan struct{}
 }
@@ -93,6 +94,7 @@ func NewVNFManager(runDir string) (*VNFManager, error) {
 
 	ensureCoreDHCPPlugin()
 	ensureCoreDHCPv6Plugin()
+	ensureCoreDHCPLivePlugins()
 
 	return &VNFManager{
 		Dir:         dir,
@@ -181,7 +183,7 @@ func (m *VNFManager) Start(ctx context.Context, vnf store.VNF, hostIf string) er
 		Str("leases", leasePath).
 		Msg("VNF started")
 
-	managed := &managedVNF{vnfType: vnf.Type, servers: servers, done: make(chan struct{})}
+	managed := &managedVNF{vnfType: vnf.Type, servers: servers, hostIf: hostIf, done: make(chan struct{})}
 	go func() {
 		err := servers.Wait()
 		if err != nil && !errors.Is(err, net.ErrClosed) {
@@ -363,6 +365,96 @@ func (m *VNFManager) Stop(ctx context.Context, vnfID int64, removeLeases bool) e
 	return m.stop(ctx, vnfID, removeLeases)
 }
 
+// clearSharedNeighbors drops the shared VNF stack's cached IPv4-to-MAC
+// mappings for a network. The DNS VNF runs on that stack, and a DHCPv4
+// reservation can move an address to a different interface MAC.
+func (m *VNFManager) clearSharedNeighbors(networkID int64) {
+	if networkID < 1 {
+		return
+	}
+	m.mu.Lock()
+	network := m.shared[networkID]
+	m.mu.Unlock()
+	if network != nil {
+		network.clearNeighbors()
+	}
+}
+
+// Reload swaps a running runtime's type-specific configuration in place. The
+// process, the CoreDHCP socket, the DNS listener, the lease file, and the GoBGP
+// server all stay up; only the handler or advertised prefix set changes. It
+// fails when the runtime is not running or the proposed config is invalid, and
+// a failed reload leaves the previous configuration serving.
+func (m *VNFManager) Reload(ctx context.Context, vnf store.VNF) error {
+	if vnf.ID < 1 {
+		return errors.New("invalid VNF id")
+	}
+	if !store.ValidVNFType(vnf.Type) {
+		return fmt.Errorf("unsupported VNF type %q", vnf.Type)
+	}
+	m.mu.Lock()
+	managed := m.servers[vnf.ID]
+	m.mu.Unlock()
+	if managed == nil {
+		return fmt.Errorf("VNF %d is not running", vnf.ID)
+	}
+	if managed.vnfType != vnf.Type {
+		return fmt.Errorf("VNF %d is a %s runtime, not %s", vnf.ID, managed.vnfType, vnf.Type)
+	}
+
+	switch vnf.Type {
+	case store.VNFTypeDHCPv4:
+		if managed.shared == nil && managed.memif == nil && managed.servers == nil {
+			return fmt.Errorf("DHCPv4 VNF %d has no running server", vnf.ID)
+		}
+		if _, err := newDHCPv4Handlers(vnf, m.leasePath(vnf.ID), m.port()); err != nil {
+			return err
+		}
+		m.registerDHCPConfig(vnf)
+		// A reservation or option write can move an address to a new interface
+		// MAC. The DNS VNF shares the network stack, so drop its cached client
+		// MACs before the next guest boots.
+		m.clearSharedNeighbors(vnf.NetworkID)
+		return nil
+	case store.VNFTypeDHCPv6:
+		if managed.servers == nil {
+			return fmt.Errorf("DHCPv6 VNF %d has no running server", vnf.ID)
+		}
+		hostIf := managed.hostIf
+		if strings.TrimSpace(hostIf) == "" {
+			hostIf = "memif"
+		}
+		if _, err := newDHCPv6Handlers(vnf, hostIf, m.leasePath(vnf.ID)); err != nil {
+			return err
+		}
+		m.registerDHCPConfig(vnf)
+		return nil
+	case store.VNFTypeDNS:
+		if managed.shared == nil {
+			return fmt.Errorf("DNS VNF %d is not running on a shared network", vnf.ID)
+		}
+		if err := managed.shared.reloadDNS(vnf); err != nil {
+			return err
+		}
+		m.registerDNSRuntime(vnf.ID, managed.shared.dnsHandler())
+		return nil
+	case store.VNFTypeBGP:
+		if managed.bgp != nil {
+			return managed.bgp.reload(ctx, vnf)
+		}
+		if managed.bgpMemif != nil && managed.bgpMemif.server != nil {
+			return managed.bgpMemif.server.reload(ctx, vnf)
+		}
+		return fmt.Errorf("BGP VNF %d has no running server", vnf.ID)
+	default:
+		return fmt.Errorf("VNF %d type %q has no daemon runtime", vnf.ID, vnf.Type)
+	}
+}
+
+// stop tears down the runtime behind vnfID, closing its shared network when it
+// was the last user, its BGP, memif, or CoreDHCP server, and forgets the
+// runtime's lease hooks. Lease files are removed only when removeLeases is set;
+// it fails with ctx.Err() or a timeout when a server does not exit in time.
 func (m *VNFManager) stop(ctx context.Context, vnfID int64, removeLeases bool) error {
 	m.mu.Lock()
 	managed := m.servers[vnfID]
@@ -572,6 +664,9 @@ func (m *VNFManager) Close() error {
 	return err
 }
 
+// stopAll stops every managed VNF under one shared context and then closes any
+// remaining shared networks, keeping lease files. Per-server failures are
+// joined into a single error.
 func (m *VNFManager) stopAll() error {
 	m.mu.Lock()
 	ids := make([]int64, 0, len(m.servers))
@@ -602,6 +697,8 @@ func (m *VNFManager) stopAll() error {
 	return errors.Join(errs...)
 }
 
+// port returns the configured DHCP port, falling back to defaultDHCPPort when
+// Port is unset or non-positive.
 func (m *VNFManager) port() int {
 	if m.Port > 0 {
 		return m.Port
@@ -609,10 +706,16 @@ func (m *VNFManager) port() int {
 	return defaultDHCPPort
 }
 
+// leasePath returns the JSON lease file path for a VNF, under the manager's
+// directory and named by VNF ID.
 func (m *VNFManager) leasePath(vnfID int64) string {
 	return filepath.Join(m.Dir, strconv.FormatInt(vnfID, 10)+".json")
 }
 
+// buildDHCPv4Config validates the VNF's gateway, range, DNS, lease time, static
+// assignments, and options and assembles the CoreDHCP v4 config listening on
+// hostIf. It rejects a range outside the gateway subnet, any range including
+// the network, broadcast, or gateway address, and ranges above maxDHCPRangeSize.
 func buildDHCPv4Config(vnf store.VNF, hostIf, leasePath string, port int) (*coredhcpconfig.Config, error) {
 	if port <= 0 {
 		port = defaultDHCPPort
@@ -686,6 +789,22 @@ func buildDHCPv4Config(vnf store.VNF, hostIf, leasePath string, port int) (*core
 		optionsArg = string(data)
 	}
 
+	// The lease path is the registry key of the live handler, so a reload can
+	// swap the handler while the CoreDHCP listener keeps its socket.
+	args := []string{
+		leasePath,
+		gateway4.String(),
+		net.IP(ipnet.Mask).String(),
+		start4.String(),
+		end4.String(),
+		strings.Join(dns, ","),
+		leasePath,
+		leaseTime.String(),
+		broadcast.String(),
+		dhcpServerIP(vnf.Config).String(),
+		staticArg,
+		optionsArg,
+	}
 	return &coredhcpconfig.Config{
 		Server4: &coredhcpconfig.ServerConfig{
 			Addresses: []net.UDPAddr{{
@@ -694,25 +813,17 @@ func buildDHCPv4Config(vnf store.VNF, hostIf, leasePath string, port int) (*core
 				Zone: hostIf,
 			}},
 			Plugins: []coredhcpconfig.PluginConfig{{
-				Name: coreDHCPv4Plugin,
-				Args: []string{
-					gateway4.String(),
-					net.IP(ipnet.Mask).String(),
-					start4.String(),
-					end4.String(),
-					strings.Join(dns, ","),
-					leasePath,
-					leaseTime.String(),
-					broadcast.String(),
-					dhcpServerIP(vnf.Config).String(),
-					staticArg,
-					optionsArg,
-				},
+				Name: coreDHCPv4LivePlugin,
+				Args: args,
 			}},
 		},
 	}, nil
 }
 
+// buildDHCPv6Config validates the VNF's IPv6 gateway prefix, range, DNS, lease
+// time, and options and assembles the CoreDHCP v6 config using the VNF-derived
+// server DUID. It rejects non-IPv6 values, ranges outside the prefix or
+// covering the gateway or subnet-router anycast address, and oversized ranges.
 func buildDHCPv6Config(vnf store.VNF, hostIf, leasePath string) (*coredhcpconfig.Config, error) {
 	gatewayCIDR := strings.TrimSpace(vnf.Config.Gateway)
 	prefix, err := netip.ParsePrefix(gatewayCIDR)
@@ -771,6 +882,19 @@ func buildDHCPv6Config(vnf store.VNF, hostIf, leasePath string) (*coredhcpconfig
 		optionsArg = string(data)
 	}
 
+	// The lease path is the registry key of the live handler, so a reload can
+	// swap the handler while the CoreDHCP listener keeps its socket.
+	args := []string{
+		leasePath,
+		gatewayCIDR,
+		start.String(),
+		end.String(),
+		strings.Join(dns, ","),
+		leasePath,
+		leaseTime.String(),
+		duidMAC.String(),
+		optionsArg,
+	}
 	return &coredhcpconfig.Config{
 		Server6: &coredhcpconfig.ServerConfig{
 			Addresses: []net.UDPAddr{{
@@ -779,22 +903,16 @@ func buildDHCPv6Config(vnf store.VNF, hostIf, leasePath string) (*coredhcpconfig
 				Zone: hostIf,
 			}},
 			Plugins: []coredhcpconfig.PluginConfig{{
-				Name: coreDHCPv6Plugin,
-				Args: []string{
-					gatewayCIDR,
-					start.String(),
-					end.String(),
-					strings.Join(dns, ","),
-					leasePath,
-					leaseTime.String(),
-					duidMAC.String(),
-					optionsArg,
-				},
+				Name: coreDHCPv6LivePlugin,
+				Args: args,
 			}},
 		},
 	}, nil
 }
 
+// dhcpServerIP returns the IPv4 server address from BindIP, falling back to the
+// gateway when BindIP is blank or not IPv4, and nil when neither parses as an
+// IPv4 CIDR.
 func dhcpServerIP(cfg store.VNFConfig) net.IP {
 	if strings.TrimSpace(cfg.BindIP) != "" {
 		if ip, _, err := net.ParseCIDR(strings.TrimSpace(cfg.BindIP)); err == nil {
@@ -809,18 +927,20 @@ func dhcpServerIP(cfg store.VNFConfig) net.IP {
 	return nil
 }
 
+// vnfLeaseTime parses the configured lease duration, returning coreDHCPLeaseTime
+// when the value is blank and an error when it is unparsable or non-positive.
+// It accepts standard durations and the legacy compact forms through
+// DecodeLeaseTime.
 func vnfLeaseTime(value string) (time.Duration, error) {
-	value = strings.TrimSpace(value)
-	if value == "" {
+	if strings.TrimSpace(value) == "" {
 		return coreDHCPLeaseTime, nil
 	}
-	duration, err := time.ParseDuration(value)
-	if err != nil || duration <= 0 {
-		return 0, fmt.Errorf("invalid DHCP lease time %q", value)
-	}
-	return duration, nil
+	return DecodeLeaseTime(value)
 }
 
+// normalizeDNS splits a comma-separated resolver list, trimming blanks, and
+// returns canonical addresses; it rejects entries that are not IPv4, or not
+// IPv6 when ipv6 is set. A blank value yields nil.
 func normalizeDNS(value string, ipv6 bool) ([]string, error) {
 	if strings.TrimSpace(value) == "" {
 		return nil, nil
@@ -851,6 +971,9 @@ func normalizeDNS(value string, ipv6 bool) ([]string, error) {
 	return out, nil
 }
 
+// v6RangeWithinLimit reports whether the inclusive IPv6 range from start to end
+// holds at most maxDHCPRangeSize addresses, computed with big integers so the
+// check cannot overflow.
 func v6RangeWithinLimit(start, end netip.Addr) bool {
 	startInt := new(big.Int).SetBytes(start.AsSlice())
 	endInt := new(big.Int).SetBytes(end.AsSlice())
@@ -859,6 +982,8 @@ func v6RangeWithinLimit(start, end netip.Addr) bool {
 	return size.Cmp(big.NewInt(maxDHCPRangeSize)) <= 0
 }
 
+// vnfDUIDMAC returns the 02:4e:56:46:xx:xx DUID-LL MAC for a VNF, built from
+// the low 16 bits of its ID.
 func vnfDUIDMAC(vnfID int64) net.HardwareAddr {
 	return net.HardwareAddr{
 		0x02, 0x4e, 0x56, 0x46,
@@ -866,6 +991,8 @@ func vnfDUIDMAC(vnfID int64) net.HardwareAddr {
 	}
 }
 
+// vnfMemifMAC returns the 02:4d:4d:xx:xx:xx MAC for the VPP side of a VNF memif,
+// built from the low 24 bits of the VNF ID.
 func vnfMemifMAC(vnfID int64) net.HardwareAddr {
 	return net.HardwareAddr{
 		0x02, 0x4d, 0x4d,
@@ -873,6 +1000,8 @@ func vnfMemifMAC(vnfID int64) net.HardwareAddr {
 	}
 }
 
+// vnfMemifDHCPMAC returns the 02:4e:4d:xx:xx:xx MAC for the gVisor side of a
+// DHCPv4 memif VNF, built from the low 24 bits of the VNF ID.
 func vnfMemifDHCPMAC(vnfID int64) net.HardwareAddr {
 	return net.HardwareAddr{
 		0x02, 0x4e, 0x4d,
@@ -891,6 +1020,8 @@ func vnfMemifBGPMAC(vnfID int64) net.HardwareAddr {
 	}
 }
 
+// vnfMemifName returns the VNF's trimmed name, or a vnf<ID> fallback when the
+// name is empty.
 func vnfMemifName(vnf store.VNF) string {
 	if name := strings.TrimSpace(vnf.Name); name != "" {
 		return name
@@ -904,6 +1035,8 @@ func VNFMemifMAC(vnfID int64) net.HardwareAddr {
 	return vnfMemifMAC(vnfID)
 }
 
+// broadcastIPv4 returns the directed broadcast address for ipnet by OR-ing the
+// host bits of the mask into the network address.
 func broadcastIPv4(ipnet *net.IPNet) net.IP {
 	ip := ipnet.IP.To4()
 	out := make(net.IP, net.IPv4len)
@@ -913,6 +1046,9 @@ func broadcastIPv4(ipnet *net.IPNet) net.IP {
 	return out
 }
 
+// waitForLink polls ip link show every 50ms until hostIf exists or timeout
+// elapses, honoring ctx cancellation. It fails immediately when the ip command
+// is not installed and with a timeout error when the link never appears.
 func waitForLink(ctx context.Context, hostIf string, timeout time.Duration) error {
 	if _, err := exec.LookPath("ip"); err != nil {
 		return fmt.Errorf("ip command is not available: %w", err)
@@ -933,6 +1069,8 @@ func waitForLink(ctx context.Context, hostIf string, timeout time.Duration) erro
 	}
 }
 
+// runIP runs the ip command with args and returns its trimmed combined output;
+// the command's exit status is returned for callers that only need success.
 func runIP(ctx context.Context, args ...string) (string, error) {
 	out, err := exec.CommandContext(ctx, "ip", args...).CombinedOutput()
 	return strings.TrimSpace(string(out)), err
@@ -961,6 +1099,8 @@ func removeLegacyDHCP(dir string, networkID int64) {
 	}
 }
 
+// readPIDFile reads a positive PID from path, reporting false when the file is
+// missing, unparsable, or does not hold a positive integer.
 func readPIDFile(path string) (int, bool) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -973,11 +1113,16 @@ func readPIDFile(path string) (int, bool) {
 	return pid, true
 }
 
+// processExists reports whether pid names a live process, counting EPERM as
+// alive because the process exists but is owned by another user.
 func processExists(pid int) bool {
 	err := syscall.Kill(pid, 0)
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
+// processIsLegacyDNSMasq reports whether pid is a dnsmasq process whose command
+// line references configPath, preventing cleanup from signalling an unrelated
+// process that reused the PID.
 func processIsLegacyDNSMasq(pid int, configPath string) bool {
 	comm, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "comm"))
 	if err != nil || strings.TrimSpace(string(comm)) != "dnsmasq" {

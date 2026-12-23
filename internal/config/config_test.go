@@ -17,6 +17,8 @@ api:
   addr: 127.0.0.1:8080
   rate_limit: 0
   check_interval: 15s
+  autostart_batch_size: 3
+  autostart_batch_delay: 45s
 vnf:
   vpp_socket: /run/vpp/api.sock
   listen: unix:///run/rookery/vnfs.sock
@@ -44,6 +46,13 @@ vnf:
 	}
 	if got := String(file.VNF.LogLevel, ""); got != "debug" {
 		t.Fatalf("log level = %q", got)
+	}
+	if file.API.AutostartBatchSize == nil || *file.API.AutostartBatchSize != 3 {
+		t.Fatalf("autostart batch size = %v", file.API.AutostartBatchSize)
+	}
+	autostartDelay, err := Duration(file.API.AutostartBatchDelay, 30*time.Second)
+	if err != nil || autostartDelay != 45*time.Second {
+		t.Fatalf("autostart batch delay = %s, %v", autostartDelay, err)
 	}
 }
 

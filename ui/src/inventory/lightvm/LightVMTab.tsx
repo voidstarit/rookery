@@ -1,6 +1,9 @@
 import { useEffect, useState } from "preact/hooks";
 import { api } from "../../shared/api";
 import { EntityLabels, useEntityLabels } from "../../shared/labels";
+import { matchesWorkloadQuery } from "../../shared/filter";
+import { ColumnPicker, useVisibleColumns } from "../../shared/columns";
+import { BulkActionBar, SelectAllCheckbox } from "../../shared/selection";
 import { showToast } from "../../shared/toast";
 import type {
   Disk,
@@ -31,6 +34,19 @@ const SECTIONS = [
 
 type Section = (typeof SECTIONS)[number]["id"];
 
+const LIGHTVM_COLUMNS = [
+  { id: "status", label: "Status" },
+  { id: "resources", label: "Resources" },
+  { id: "boot", label: "Boot images" },
+  { id: "image", label: "Container image" },
+  { id: "workload", label: "Workload" },
+  { id: "interfaces", label: "Interfaces" },
+  { id: "updated", label: "Updated" },
+] as const;
+
+/**
+ * formatBytes renders a byte count in B, KB, MB, or GB, dropping the decimal for exact multiples.
+ */
 function formatBytes(bytes: number): string {
   const value = Number(bytes) || 0;
   if (value >= 1024 ** 3) {
@@ -45,6 +61,10 @@ function formatBytes(bytes: number): string {
   return `${value} B`;
 }
 
+/**
+ * formatDate renders a timestamp with a medium date and short time, or an em dash when unset or
+ * invalid.
+ */
 function formatDate(value: string | undefined): string {
   if (!value) {
     return "—";
@@ -56,20 +76,52 @@ function formatDate(value: string | undefined): string {
   return date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
+/**
+ * sortArtifacts returns a copy of the list sorted by name, ignoring case and mutating nothing.
+ */
 function sortArtifacts<T extends { name: string }>(items: T[]): T[] {
   return [...items].sort((a, b) =>
     a.name.localeCompare(b.name, undefined, { sensitivity: "base" })
   );
 }
 
+/**
+ * sectionFor maps an artifact kind to the sub-tab section that lists it.
+ */
 function sectionFor(kind: LightVMArtifactKind): Section {
   return kind === "kernel" ? "kernels" : "initramfs";
 }
 
+/**
+ * endpointFor returns the REST collection path for a kernel or initramfs artifact kind.
+ */
 function endpointFor(kind: LightVMArtifactKind): string {
   return kind === "kernel" ? "/api/lightvm/kernels" : "/api/lightvm/initramfs";
 }
 
+/**
+ * isLightVMRunning reports whether a LightVM is running or transitioning to running, matching the
+ * row Start/Stop toggle.
+ */
+function isLightVMRunning(vm: LightVM): boolean {
+  return vm.status === "running" || vm.status === "starting";
+}
+
+/**
+ * lightVMNeedsRuntimeTools reports whether starting a LightVM requires buildah and virtiofsd for
+ * its container image or virtiofs shares.
+ */
+function lightVMNeedsRuntimeTools(vm: LightVM): boolean {
+  const shares = Array.isArray(vm.virtiofs_shares) ? vm.virtiofs_shares : [];
+  return Boolean(vm.image) || shares.length > 0;
+}
+
+/**
+ * LightVMTab renders the LightVM inventory as kernels, initramfs, and instance sub-tabs, refreshing
+ * on mount and when the lightvm tab becomes active; it opens the artifact and instance dialogs from
+ * the route, starts, stops, and opens consoles for instances, and mirrors changes as rookery:*
+ * events.
+ */
 export function LightVMTab() {
   const [kernels, setKernels] = useState<LightVMKernel[]>([]);
   const [initramfs, setInitramfs] = useState<LightVMInitramfs[]>([]);
@@ -82,6 +134,14 @@ export function LightVMTab() {
   const [initramfsError, setInitramfsError] = useState("");
   const [lightVMError, setLightVMError] = useState("");
   const [lightVMAction, setLightVMAction] = useState("");
+  const [lightVMFilter, setLightVMFilter] = useState("");
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const {
+    visible: visibleColumns,
+    toggleColumn,
+    resetColumns,
+  } = useVisibleColumns("rookery:ui:columns:lightvm", LIGHTVM_COLUMNS);
   const [runtimeStatus, setRuntimeStatus] = useState<StatusResponse["lightvm"] | null>(null);
   const [dialog, setDialog] = useState<{
     kind: LightVMArtifactKind;
@@ -221,6 +281,24 @@ export function LightVMTab() {
     // The listeners use only state setters and stable API helpers.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    const valid = new Set(lightvms.map((vm) => vm.id));
+    setSelectedIds((current) => {
+      for (const id of current) {
+        if (!valid.has(id)) {
+          const next = new Set<string>();
+          for (const item of current) {
+            if (valid.has(item)) {
+              next.add(item);
+            }
+          }
+          return next;
+        }
+      }
+      return current;
+    });
+  }, [lightvms]);
 
   useEffect(() => {
     const [root, second, third, fourth] = route.segments;
@@ -429,15 +507,216 @@ export function LightVMTab() {
         : "No LightVM initramfs uploaded"
       : `${initramfs.length} initramfs image${initramfs.length === 1 ? "" : "s"}`;
 
+  const filteringLightVMs = lightVMFilter.trim() !== "";
+  const filteredLightVMs = lightvms.filter((vm) =>
+    matchesWorkloadQuery(lightVMFilter, {
+      name: vm.name,
+      description: vm.description,
+      labels: lightVMLabels.labels[vm.id],
+    })
+  );
   const lightVMSummary =
     lightvms.length === 0
       ? loading
         ? "Loading LightVMs…"
         : "No LightVMs defined"
-      : `${lightvms.length} LightVM${lightvms.length === 1 ? "" : "s"} · ${
-          lightvms.filter((vm) => vm.status === "running").length
-        } running`;
+      : filteringLightVMs
+        ? `Showing ${filteredLightVMs.length} of ${lightvms.length} LightVM${
+            lightvms.length === 1 ? "" : "s"
+          } · ${filteredLightVMs.filter((vm) => vm.status === "running").length} running`
+        : `${lightvms.length} LightVM${lightvms.length === 1 ? "" : "s"} · ${
+            lightvms.filter((vm) => vm.status === "running").length
+          } running`;
   const runtimeReady = runtimeStatus?.ready !== false;
+  const selectedLightVMs = lightvms.filter((vm) => selectedIds.has(vm.id));
+  const startableSelected = selectedLightVMs.filter(
+    (vm) =>
+      !isLightVMRunning(vm) &&
+      (runtimeReady || !lightVMNeedsRuntimeTools(vm))
+  );
+  const runningSelected = selectedLightVMs.filter(isLightVMRunning);
+  const restartableSelected = selectedLightVMs.filter(
+    (vm) => vm.status === "running" && !vm.ephemeral
+  );
+  const allFilteredSelected =
+    filteredLightVMs.length > 0 &&
+    filteredLightVMs.every((vm) => selectedIds.has(vm.id));
+  const someFilteredSelected = filteredLightVMs.some((vm) => selectedIds.has(vm.id));
+
+  const toggleLightVMSelection = (id: string, checked: boolean) => {
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      if (checked) {
+        next.add(id);
+      } else {
+        next.delete(id);
+      }
+      return next;
+    });
+  };
+
+  const toggleFilteredLightVMs = (checked: boolean) => {
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      for (const vm of filteredLightVMs) {
+        if (checked) {
+          next.add(vm.id);
+        } else {
+          next.delete(vm.id);
+        }
+      }
+      return next;
+    });
+  };
+
+  const runBulkLightVMOperation = async (
+    action: "start" | "stop" | "restart",
+    targets: LightVM[]
+  ) => {
+    if (targets.length === 0 || bulkBusy) {
+      return;
+    }
+    const verbs = {
+      start: { present: "start", past: "Started" },
+      stop: { present: "stop", past: "Stopped" },
+      restart: { present: "restart", past: "Restarted" },
+    } as const;
+    const verb = verbs[action];
+    setBulkBusy(true);
+    setLightVMError("");
+    try {
+      const results = await Promise.allSettled(
+        targets.map(async (vm) => {
+          if (action === "restart") {
+            await api<LightVM>(`/api/lightvm/instances/${vm.id}/stop`, {
+              method: "POST",
+            });
+            return api<LightVM>(`/api/lightvm/instances/${vm.id}/start`, {
+              method: "POST",
+            });
+          }
+          return api<LightVM>(`/api/lightvm/instances/${vm.id}/${action}`, {
+            method: "POST",
+          });
+        })
+      );
+      const updated = new Map<string, LightVM>();
+      const removed = new Set<string>();
+      const failures: unknown[] = [];
+      results.forEach((result) => {
+        if (result.status === "fulfilled") {
+          const item = result.value;
+          if (item.ephemeral && item.status === "terminated") {
+            removed.add(item.id);
+          } else {
+            updated.set(item.id, item);
+          }
+        } else {
+          failures.push(result.reason);
+        }
+      });
+      if (updated.size > 0 || removed.size > 0) {
+        const next: LightVM[] = [];
+        for (const vm of lightvms) {
+          if (removed.has(vm.id)) {
+            continue;
+          }
+          next.push(updated.get(vm.id) ?? vm);
+        }
+        publishLightVMs(sortArtifacts(next));
+        if (removed.size > 0) {
+          setSelectedIds((current) => {
+            const nextSelected = new Set(current);
+            for (const id of removed) {
+              nextSelected.delete(id);
+            }
+            return nextSelected;
+          });
+        }
+      }
+      await Promise.allSettled([loadLightVMs(false), loadInterfaces(), loadDisks()]);
+      if (failures.length > 0) {
+        const detail = failures[0] instanceof Error ? failures[0].message : String(failures[0]);
+        setLightVMError(
+          `Could not ${verb.present} ${failures.length} of ${targets.length} LightVM${
+            targets.length === 1 ? "" : "s"
+          }: ${detail}`
+        );
+      }
+      const messages: string[] = [];
+      if (updated.size > 0) {
+        messages.push(
+          `${verb.past} ${updated.size} LightVM${updated.size === 1 ? "" : "s"}`
+        );
+      }
+      if (removed.size > 0) {
+        messages.push(
+          `Terminated ${removed.size} ephemeral LightVM${removed.size === 1 ? "" : "s"}`
+        );
+      }
+      if (messages.length > 0) {
+        showToast(messages.join(" · "));
+      }
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const deleteSelectedLightVMs = async () => {
+    const targets = selectedLightVMs;
+    if (targets.length === 0 || bulkBusy) {
+      return;
+    }
+    const label = `${targets.length} LightVM${targets.length === 1 ? "" : "s"}`;
+    if (
+      !window.confirm(
+        `Delete ${label}?\n\nThe definitions are removed and their network interfaces are released.`
+      )
+    ) {
+      return;
+    }
+    setBulkBusy(true);
+    setLightVMError("");
+    try {
+      const results = await Promise.allSettled(
+        targets.map((vm) => api(`/api/lightvm/instances/${vm.id}`, { method: "DELETE" }))
+      );
+      const deleted = new Set<string>();
+      const failed = new Set<string>();
+      let firstFailure: unknown;
+      results.forEach((result, index) => {
+        if (result.status === "fulfilled") {
+          deleted.add(targets[index].id);
+        } else {
+          failed.add(targets[index].id);
+          if (firstFailure === undefined) {
+            firstFailure = result.reason;
+          }
+        }
+      });
+      if (deleted.size > 0) {
+        publishLightVMs(lightvms.filter((vm) => !deleted.has(vm.id)));
+      }
+      setSelectedIds(failed);
+      await Promise.allSettled([loadLightVMs(false), loadInterfaces(), loadDisks()]);
+      if (failed.size > 0) {
+        const detail =
+          firstFailure instanceof Error ? firstFailure.message : String(firstFailure);
+        setLightVMError(
+          `Could not delete ${failed.size} of ${targets.length} LightVM${
+            targets.length === 1 ? "" : "s"
+          }: ${detail}`
+        );
+      }
+      if (deleted.size > 0) {
+        showToast(
+          `Deleted ${deleted.size} LightVM${deleted.size === 1 ? "" : "s"}`
+        );
+      }
+    } finally {
+      setBulkBusy(false);
+    }
+  };
 
   return (
     <>
@@ -705,7 +984,22 @@ export function LightVMTab() {
             <h2 id="lightvms-heading">LightVMs</h2>
             <p class="panel-subtitle">{lightVMSummary}</p>
           </div>
-          <div class="actions">
+          <div class="actions list-controls">
+            <input
+              class="filter-input"
+              type="search"
+              aria-label="Filter LightVMs by name or label"
+              placeholder="Filter by name or label…"
+              value={lightVMFilter}
+              disabled={lightvms.length === 0}
+              onInput={(event) => setLightVMFilter(event.currentTarget.value)}
+            />
+            <ColumnPicker
+              options={LIGHTVM_COLUMNS}
+              visible={visibleColumns}
+              onToggle={toggleColumn}
+              onReset={resetColumns}
+            />
             <button class="button ghost" type="button" disabled={loading} onClick={() => void refresh()}>
               {loading ? "Refreshing…" : "Refresh"}
             </button>
@@ -746,41 +1040,140 @@ export function LightVMTab() {
           </div>
         ) : null}
 
+        <BulkActionBar
+          selectedCount={selectedLightVMs.length}
+          busy={bulkBusy}
+          onClear={() => setSelectedIds(new Set())}
+        >
+          <button
+            class="button ghost"
+            type="button"
+            disabled={bulkBusy || startableSelected.length === 0}
+            title={
+              startableSelected.length === 0
+                ? "No selected LightVMs can be started."
+                : ""
+            }
+            onClick={() => void runBulkLightVMOperation("start", startableSelected)}
+          >
+            Start{startableSelected.length > 0 ? ` (${startableSelected.length})` : ""}
+          </button>
+          <button
+            class="button ghost"
+            type="button"
+            disabled={bulkBusy || runningSelected.length === 0}
+            title={
+              runningSelected.length === 0 ? "No selected LightVMs are running." : ""
+            }
+            onClick={() => void runBulkLightVMOperation("stop", runningSelected)}
+          >
+            Stop{runningSelected.length > 0 ? ` (${runningSelected.length})` : ""}
+          </button>
+          <button
+            class="button ghost"
+            type="button"
+            disabled={bulkBusy || restartableSelected.length === 0}
+            title={
+              restartableSelected.length === 0
+                ? "No selected LightVMs are running to restart."
+                : ""
+            }
+            onClick={() => void runBulkLightVMOperation("restart", restartableSelected)}
+          >
+            Restart{restartableSelected.length > 0 ? ` (${restartableSelected.length})` : ""}
+          </button>
+          <button
+            class="button ghost danger"
+            type="button"
+            disabled={bulkBusy}
+            onClick={() => void deleteSelectedLightVMs()}
+          >
+            Delete ({selectedLightVMs.length})
+          </button>
+        </BulkActionBar>
+
+        {lightvms.length > 0 && filteredLightVMs.length > 0 ? (
+          <div class="mobile-select-bar">
+            <label class="checkbox-row">
+              <SelectAllCheckbox
+                checked={allFilteredSelected}
+                indeterminate={someFilteredSelected && !allFilteredSelected}
+                disabled={filteredLightVMs.length === 0}
+                label="Select all visible LightVMs"
+                onChange={toggleFilteredLightVMs}
+              />
+              <span>Select all visible ({filteredLightVMs.length})</span>
+            </label>
+          </div>
+        ) : null}
+
         <div class="table-wrap">
-          {lightvms.length > 0 ? (
-            <table>
+          {lightvms.length > 0 && filteredLightVMs.length === 0 ? (
+            <div class="empty">
+              <div class="empty-mark" aria-hidden="true">
+                ⌕
+              </div>
+              <h3>No matching LightVMs</h3>
+              <p>No LightVM names, descriptions, or labels match “{lightVMFilter.trim()}”.</p>
+              <button class="button ghost" type="button" onClick={() => setLightVMFilter("")}>
+                Clear filter
+              </button>
+            </div>
+          ) : lightvms.length > 0 ? (
+            <table class="responsive-table">
               <thead>
                 <tr>
+                  <th scope="col" class="selection-col">
+                    <SelectAllCheckbox
+                      checked={allFilteredSelected}
+                      indeterminate={someFilteredSelected && !allFilteredSelected}
+                      disabled={filteredLightVMs.length === 0}
+                      label="Select all visible LightVMs"
+                      onChange={toggleFilteredLightVMs}
+                    />
+                  </th>
                   <th scope="col">Name</th>
-                  <th scope="col">Status</th>
-                  <th scope="col">Resources</th>
-                  <th scope="col">Boot images</th>
-                  <th scope="col">Container image</th>
-                  <th scope="col">Workload</th>
-                  <th scope="col">Interfaces</th>
-                  <th scope="col" class="hide-sm">Updated</th>
-                  <th scope="col">
+                  {visibleColumns.has("status") ? <th scope="col">Status</th> : null}
+                  {visibleColumns.has("resources") ? <th scope="col">Resources</th> : null}
+                  {visibleColumns.has("boot") ? <th scope="col">Boot images</th> : null}
+                  {visibleColumns.has("image") ? <th scope="col">Container image</th> : null}
+                  {visibleColumns.has("workload") ? <th scope="col">Workload</th> : null}
+                  {visibleColumns.has("interfaces") ? <th scope="col">Interfaces</th> : null}
+                  {visibleColumns.has("updated") ? (
+                    <th scope="col" class="hide-sm">Updated</th>
+                  ) : null}
+                  <th scope="col" class="row-actions-col">
                     <span class="sr-only">Actions</span>
                   </th>
                 </tr>
               </thead>
               <tbody>
-                {lightvms.map((vm) => {
+                {filteredLightVMs.map((vm) => {
                   const args = Array.isArray(vm.executable_args) ? vm.executable_args : [];
                   const env = Array.isArray(vm.env) ? vm.env : [];
                   const configFiles = Array.isArray(vm.config_files) ? vm.config_files : [];
                   const attached = Array.isArray(vm.interfaces) ? vm.interfaces : [];
                   const consoles = Array.isArray(vm.consoles) ? vm.consoles : [];
                   const paused = Boolean(vm.run_state?.startsWith("paused"));
-                  const running = vm.status === "running" || vm.status === "starting";
+                  const running = isLightVMRunning(vm);
                   const starting = lightVMAction === `start:${vm.id}`;
                   const stopping = lightVMAction === `stop:${vm.id}`;
-                  const shares = Array.isArray(vm.virtiofs_shares) ? vm.virtiofs_shares : [];
-                  const needsRuntimeTools = Boolean(vm.image) || shares.length > 0;
-                  const runtimeBlocked = !runtimeReady && needsRuntimeTools;
+                  const runtimeBlocked = !runtimeReady && lightVMNeedsRuntimeTools(vm);
+                  const selected = selectedIds.has(vm.id);
                   return (
-                    <tr key={vm.id}>
-                      <td>
+                    <tr key={vm.id} class={selected ? "selected-row" : undefined}>
+                      <td class="selection-col">
+                        <input
+                          class="selection-checkbox"
+                          type="checkbox"
+                          aria-label={`Select ${vm.name}`}
+                          checked={selected}
+                          onChange={(event) =>
+                            toggleLightVMSelection(vm.id, event.currentTarget.checked)
+                          }
+                        />
+                      </td>
+                      <td class="cell-primary">
                         <span class="vm-name">{vm.name}</span>
                         {vm.description ? (
                           <span class="vm-description" title={vm.description}>
@@ -803,65 +1196,83 @@ export function LightVMTab() {
                           onSaved={(labels) => lightVMLabels.setEntityLabels(vm.id, labels)}
                         />
                       </td>
-                      <td>
-                        <span class="status-badge" data-status={paused ? "paused" : vm.status}>
-                          {paused ? vm.run_state : vm.status || "unknown"}
-                        </span>
-                        {vm.console_socket ? (
-                          <span class="vm-description mono" title={vm.console_socket}>
-                            {vm.console_socket}
+                      {visibleColumns.has("status") ? (
+                        <td class="cell-status">
+                          <span class="status-badge" data-status={paused ? "paused" : vm.status}>
+                            {paused ? vm.run_state : vm.status || "unknown"}
                           </span>
-                        ) : null}
-                      </td>
-                      <td class="mono">
-                        <span>{vm.vcpus} vCPU · {vm.memory_mb} MB</span>
-                        {vm.console_enabled ? <span class="vm-description">console enabled</span> : null}
-                        <span class="vm-description">
-                          {consoles.length} console{consoles.length === 1 ? "" : "s"}
-                        </span>
-                        {vm.cgroup_class ? (
-                          <span class="vm-description">cgroup {vm.cgroup_class}</span>
-                        ) : null}
-                      </td>
-                      <td>
-                        <span class="vm-name">{vm.kernel_name || "—"}</span>
-                        <span class="vm-description">{vm.initramfs_name || "—"}</span>
-                        <span class="vm-description mono" title={vm.append}>
-                          {vm.append ? `append: ${vm.append}` : "append: none"}
-                        </span>
-                      </td>
-                      <td class="mono">{vm.image || "disk boot"}</td>
-                      <td>
-                        <span
-                          class="vm-name mono"
-                          title={vm.executable_script || vm.executable_path || ""}
+                          {vm.console_socket ? (
+                            <span class="vm-description mono" title={vm.console_socket}>
+                              {vm.console_socket}
+                            </span>
+                          ) : null}
+                        </td>
+                      ) : null}
+                      {visibleColumns.has("resources") ? (
+                        <td class="mono" data-label="Resources">
+                          <span>{vm.vcpus} vCPU · {vm.memory_mb} MB</span>
+                          {vm.console_enabled ? <span class="vm-description">console enabled</span> : null}
+                          <span class="vm-description">
+                            {consoles.length} console{consoles.length === 1 ? "" : "s"}
+                          </span>
+                          {vm.cgroup_class ? (
+                            <span class="vm-description">cgroup {vm.cgroup_class}</span>
+                          ) : null}
+                        </td>
+                      ) : null}
+                      {visibleColumns.has("boot") ? (
+                        <td data-label="Boot images">
+                          <span class="vm-name">{vm.kernel_name || "—"}</span>
+                          <span class="vm-description">{vm.initramfs_name || "—"}</span>
+                          <span class="vm-description mono" title={vm.append}>
+                            {vm.append ? `append: ${vm.append}` : "append: none"}
+                          </span>
+                        </td>
+                      ) : null}
+                      {visibleColumns.has("image") ? (
+                        <td class="mono" data-label="Container image">{vm.image || "disk boot"}</td>
+                      ) : null}
+                      {visibleColumns.has("workload") ? (
+                        <td data-label="Workload">
+                          <span
+                            class="vm-name mono"
+                            title={vm.executable_script || vm.executable_path || ""}
+                          >
+                            {vm.executable_script ? "inline script" : vm.executable_path || "—"}
+                          </span>
+                          <span class="vm-description mono" title={args.join(" ")}>
+                            {vm.executable_script
+                              ? vm.image
+                                ? "contents written to /.entrypoint"
+                                : "startup-cmd in rookery-config"
+                              : args.length
+                                ? args.join(" ")
+                                : "no arguments"}
+                          </span>
+                          <span class="vm-description">
+                            {env.length} env var{env.length === 1 ? "" : "s"}
+                            {configFiles.length > 0
+                              ? ` · ${configFiles.length} config file${configFiles.length === 1 ? "" : "s"}`
+                              : ""}
+                            {!vm.image && (env.length > 0 || configFiles.length > 0 || vm.executable_path || vm.executable_script)
+                              ? " · rookery-config"
+                              : ""}
+                          </span>
+                        </td>
+                      ) : null}
+                      {visibleColumns.has("interfaces") ? (
+                        <td
+                          class={attached.length ? "mono" : "mono muted"}
+                          data-label="Interfaces"
+                          title={attached.map((item) => item.name).join(", ")}
                         >
-                          {vm.executable_script ? "inline script" : vm.executable_path || "—"}
-                        </span>
-                        <span class="vm-description mono" title={args.join(" ")}>
-                          {vm.executable_script
-                            ? vm.image
-                              ? "contents written to /.entrypoint"
-                              : "startup-cmd in rookery-config"
-                            : args.length
-                              ? args.join(" ")
-                              : "no arguments"}
-                        </span>
-                        <span class="vm-description">
-                          {env.length} env var{env.length === 1 ? "" : "s"}
-                          {configFiles.length > 0
-                            ? ` · ${configFiles.length} config file${configFiles.length === 1 ? "" : "s"}`
-                            : ""}
-                          {!vm.image && (env.length > 0 || configFiles.length > 0 || vm.executable_path || vm.executable_script)
-                            ? " · rookery-config"
-                            : ""}
-                        </span>
-                      </td>
-                      <td class={attached.length ? "mono" : "mono muted"} title={attached.map((item) => item.name).join(", ")}>
-                        {attached.length ? attached.map((item) => item.name).join(", ") : "none"}
-                      </td>
-                      <td class="updated hide-sm">{formatDate(vm.updated_at)}</td>
-                      <td>
+                          {attached.length ? attached.map((item) => item.name).join(", ") : "none"}
+                        </td>
+                      ) : null}
+                      {visibleColumns.has("updated") ? (
+                        <td class="updated hide-sm" data-label="Updated">{formatDate(vm.updated_at)}</td>
+                      ) : null}
+                      <td class="row-actions-col">
                         <div class="actions">
                           {running ? (
                             <button

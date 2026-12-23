@@ -10,22 +10,50 @@ import (
 	"strings"
 	"sync"
 
-	rookeryv1 "github.com/voidstarit/rookery/design/gen/rookery/v1"
 	"github.com/voidstarit/rookery/internal/host"
 	"github.com/voidstarit/rookery/internal/netutil"
 	"github.com/voidstarit/rookery/internal/store"
 )
 
-// Backend exposes the VPP/NAT/DHCP runtime used by lifecycle operations.
+// Backend exposes the VPP/NAT/DHCP runtime and the type-specific validators
+// used by lifecycle operations.
 type Backend interface {
 	VPPBlocked() (bool, string)
-	NormalizeVNFConfig(vnfType string, config *rookeryv1.VNFConfig) (store.VNFConfig, error)
 	VNFWritesReady(vnfType string) error
-	ApplyNATGatewayToDHCPConfig(ctx context.Context, networkID int64, vnfType string, config *store.VNFConfig) error
+
+	// Normalizers validate and canonicalize typed parent configuration.
+	NormalizeDHCPVNFConfig(family string, config store.DHCPVNFConfig) (store.DHCPVNFConfig, error)
+	NormalizeNAT44VNFConfig(config store.NAT44VNFConfig) (store.NAT44VNFConfig, error)
+	NormalizeBGPVNFConfig(config store.BGPVNFConfig) (store.BGPVNFConfig, error)
+	// ApplyNATGatewayToDHCPConfig rewrites the derived NAT gateway and bind
+	// address of a DHCPv4 config, rejecting ranges outside the network CIDR.
+	ApplyNATGatewayToDHCPConfig(ctx context.Context, networkID int64, family string, config *store.DHCPVNFConfig) error
+
+	// Child validators check a new or updated row against its parent and the
+	// sibling rows that remain.
+	NormalizeDHCPStaticAssignment(ctx context.Context, vnf store.VNF, item store.DHCPStaticAssignment) (store.DHCPStaticAssignment, error)
+	NormalizeDHCPOption(ctx context.Context, vnf store.VNF, item store.DHCPOption) (store.DHCPOption, error)
+	NormalizeDNSRecord(ctx context.Context, vnf store.VNF, siblings []store.DNSRecord, item store.DNSRecord) (store.DNSRecord, error)
+	NormalizeDNSForwarder(ctx context.Context, vnf store.VNF, siblings []store.DNSForwarder, item store.DNSForwarder) (store.DNSForwarder, error)
+	NormalizeDNATRule(ctx context.Context, vnf store.VNF, siblings []store.DNATRule, item store.DNATRule) (store.DNATRule, error)
+	NormalizeBGPPrefix(ctx context.Context, vnf store.VNF, prefix string) (store.BGPPrefix, error)
+
 	ActivateVNF(ctx context.Context, vnf store.VNF) (store.VNF, error)
 	StopVNF(ctx context.Context, vnf store.VNF, removeLeases bool) error
+	// Running reports whether the VNF runtime is currently up. A child write on
+	// an enabled but stopped runtime keeps the row and does not fail.
+	Running(ctx context.Context, vnf store.VNF) bool
+	// QueueVNFResync records an enabled VNF whose runtime could not be updated
+	// because the daemon was unreachable. The API retries it once the daemon is
+	// reachable again.
+	QueueVNFResync(vnf store.VNF)
+	// ReloadVNF swaps a running runtime's configuration in place. It is a
+	// no-op for a VNF that is enabled but whose runtime is not running.
+	ReloadVNF(ctx context.Context, vnf store.VNF) error
 	ActivateNAT44(ctx context.Context, vnf store.VNF) (store.VNF, error)
 	StopNAT44(ctx context.Context, vnf store.VNF) error
+	// ApplyNAT44DNATRules replaces the VNF's VPP static mappings in place.
+	ApplyNAT44DNATRules(ctx context.Context, vnf store.VNF) error
 	CleanupNetworkBVIAfterNATDelete(ctx context.Context, networkID int64) error
 	CleanupLegacyNetworkVNF(ctx context.Context, network store.Network) error
 	DeleteBVI(ctx context.Context, name string) error
@@ -48,6 +76,8 @@ type Service struct {
 	resourceMu *sync.Mutex
 }
 
+// New returns a Service that runs VNF and network operations against st and
+// backend, serializing mutating work with resourceMu.
 func New(st *store.Store, backend Backend, resourceMu *sync.Mutex) *Service {
 	return &Service{store: st, backend: backend, resourceMu: resourceMu}
 }
@@ -58,6 +88,8 @@ type VNFError struct {
 	Err     error
 }
 
+// Error returns Message when set, otherwise the wrapped error, falling back to
+// a generic VNF operation failure message.
 func (e *VNFError) Error() string {
 	if e.Message != "" {
 		return e.Message
@@ -67,9 +99,18 @@ func (e *VNFError) Error() string {
 	}
 	return "VNF operation failed"
 }
+
+// Unwrap returns the wrapped error so errors.Is and errors.As can inspect the
+// underlying cause.
 func (e *VNFError) Unwrap() error { return e.Err }
+
+// VNFStatus returns the HTTP status and client-facing message, replacing the
+// detail of server errors (status 500 and above) with a generic message.
 func (e *VNFError) VNFStatus() (int, string) {
 	if e.Status >= 500 {
+		if e.Message != "" {
+			return e.Status, e.Message
+		}
 		return e.Status, "VNF operation failed"
 	}
 	return e.Status, e.Error()
@@ -81,6 +122,8 @@ type NetworkError struct {
 	Err     error
 }
 
+// Error returns Message when set, otherwise the wrapped error, falling back to
+// a generic network operation failure message.
 func (e *NetworkError) Error() string {
 	if e.Message != "" {
 		return e.Message
@@ -90,7 +133,13 @@ func (e *NetworkError) Error() string {
 	}
 	return "network operation failed"
 }
+
+// Unwrap returns the wrapped error so errors.Is and errors.As can inspect the
+// underlying cause.
 func (e *NetworkError) Unwrap() error { return e.Err }
+
+// NetworkStatus returns the HTTP status and client-facing message. Server
+// errors expose the wrapped error or Message, while client errors use Error.
 func (e *NetworkError) NetworkStatus() (int, string) {
 	if e.Status >= 500 {
 		if e.Err != nil {
@@ -106,307 +155,35 @@ func (e *NetworkError) NetworkStatus() (int, string) {
 
 var lvmNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
+// inputError wraps message in a VNFError with status 400 Bad Request.
 func inputError(message string) error {
 	return &VNFError{Status: http.StatusBadRequest, Message: message}
 }
+
+// conflictError wraps message in a VNFError with status 409 Conflict.
 func conflictError(message string) error {
 	return &VNFError{Status: http.StatusConflict, Message: message}
 }
+
+// unavailableError wraps message in a VNFError with status 503 Service
+// Unavailable.
 func unavailableError(message string) error {
 	return &VNFError{Status: http.StatusServiceUnavailable, Message: message}
 }
+
+// internalError wraps err in a VNFError with status 500 Internal Server Error.
 func internalError(err error) error {
 	return &VNFError{Status: http.StatusInternalServerError, Err: err}
 }
 
-func (s *Service) validateDHCPDNSIntegration(ctx context.Context, networkID int64, vnfType string, config store.VNFConfig) error {
-	if config.DNSVNFID == 0 {
-		return nil
-	}
-	if vnfType != store.VNFTypeDHCPv4 && vnfType != store.VNFTypeDHCPv6 {
-		return errors.New("dns_vnf_id is supported for DHCP VNFs only")
-	}
-	target, err := s.store.GetVNF(ctx, config.DNSVNFID)
-	if err != nil {
-		if errors.Is(err, store.ErrVNFNotFound) {
-			return errors.New("selected DNS VNF not found")
-		}
-		return err
-	}
-	if target.Type != store.VNFTypeDNS {
-		return errors.New("selected VNF is not a DNS VNF")
-	}
-	if target.NetworkID != networkID {
-		return errors.New("selected DNS VNF must belong to the same network")
-	}
-	return nil
-}
-
-func (s *Service) CreateVNF(ctx context.Context, request *rookeryv1.CreateVNFRequest) (store.VNF, error) {
-	name := strings.TrimSpace(request.GetName())
-	switch {
-	case name == "":
-		return store.VNF{}, inputError("name is required")
-	case len(name) > 64:
-		return store.VNF{}, inputError("name must be at most 64 characters")
-	case !lvmNamePattern.MatchString(name):
-		return store.VNF{}, inputError("name must start with a letter or digit and contain only letters, digits, dots, dashes, and underscores")
-	}
-	vnfType := strings.ToLower(strings.TrimSpace(request.GetType()))
-	if !store.ValidVNFType(vnfType) {
-		return store.VNF{}, inputError("unsupported VNF type")
-	}
-	if request.GetNetworkId() < 1 {
-		return store.VNF{}, inputError("network_id is required")
-	}
-	config, err := s.backend.NormalizeVNFConfig(vnfType, request.GetConfig())
-	if err != nil {
-		return store.VNF{}, inputError(err.Error())
-	}
-	s.resourceMu.Lock()
-	defer s.resourceMu.Unlock()
-	network, err := s.store.GetNetwork(ctx, request.GetNetworkId())
-	if err != nil {
-		if errors.Is(err, store.ErrNetworkNotFound) {
-			return store.VNF{}, inputError("network not found")
-		}
-		return store.VNF{}, internalError(err)
-	}
-	if err := s.validateDHCPDNSIntegration(ctx, network.ID, vnfType, config); err != nil {
-		return store.VNF{}, inputError(err.Error())
-	}
-	existing, err := s.store.ListVNFsByNetwork(ctx, network.ID)
-	if err != nil {
-		return store.VNF{}, internalError(err)
-	}
-	for _, item := range existing {
-		if item.Type == vnfType {
-			return store.VNF{}, conflictError(fmt.Sprintf("network already has a %s VNF", vnfType))
-		}
-	}
-	if err := s.backend.ApplyNATGatewayToDHCPConfig(ctx, network.ID, vnfType, &config); err != nil {
-		return store.VNF{}, inputError(err.Error())
-	}
-	enabled := request.Enabled != nil && request.GetEnabled()
-	if enabled {
-		if err := s.backend.VNFWritesReady(vnfType); err != nil {
-			return store.VNF{}, unavailableError(err.Error())
-		}
-	}
-	created, err := s.store.CreateVNF(ctx, store.VNF{Name: name, NetworkID: network.ID, Type: vnfType, Enabled: false, Config: config})
-	if err != nil {
-		if errors.Is(err, store.ErrVNFNameTaken) {
-			return store.VNF{}, conflictError("a VNF with that name already exists")
-		}
-		return store.VNF{}, internalError(err)
-	}
-	if !enabled {
-		return created, nil
-	}
-	if vnfType == store.VNFTypeNAT44 {
-		created, err = s.backend.ActivateNAT44(ctx, created)
-	} else {
-		created, err = s.backend.ActivateVNF(ctx, created)
-	}
-	if err != nil {
-		_ = s.store.DeleteVNF(ctx, created.ID)
-		return store.VNF{}, internalError(fmt.Errorf("could not start VNF: %w", err))
-	}
-	return created, nil
-}
-
-func (s *Service) UpdateVNF(ctx context.Context, request *rookeryv1.UpdateVNFRequest) (store.VNF, error) {
-	s.resourceMu.Lock()
-	defer s.resourceMu.Unlock()
-	existing, err := s.store.GetVNF(ctx, request.GetId())
-	if err != nil {
-		if errors.Is(err, store.ErrVNFNotFound) {
-			return store.VNF{}, &VNFError{Status: http.StatusNotFound, Message: "vnf not found"}
-		}
-		return store.VNF{}, internalError(err)
-	}
-	name := existing.Name
-	if request.Name != nil {
-		name = strings.TrimSpace(request.GetName())
-		switch {
-		case name == "":
-			return store.VNF{}, inputError("name is required")
-		case len(name) > 64:
-			return store.VNF{}, inputError("name must be at most 64 characters")
-		case !lvmNamePattern.MatchString(name):
-			return store.VNF{}, inputError("name must start with a letter or digit and contain only letters, digits, dots, dashes, and underscores")
-		}
-	}
-	config := existing.Config
-	if request.Config != nil {
-		config, err = s.backend.NormalizeVNFConfig(existing.Type, request.Config)
-		if err != nil {
-			return store.VNF{}, inputError(err.Error())
-		}
-	}
-	if existing.Type == store.VNFTypeDHCPv4 {
-		if err := s.backend.ApplyNATGatewayToDHCPConfig(ctx, existing.NetworkID, existing.Type, &config); err != nil {
-			return store.VNF{}, inputError(err.Error())
-		}
-	}
-	if err := s.validateDHCPDNSIntegration(ctx, existing.NetworkID, existing.Type, config); err != nil {
-		return store.VNF{}, inputError(err.Error())
-	}
-	enabled := existing.Enabled
-	if request.Enabled != nil {
-		enabled = request.GetEnabled()
-	}
-	if enabled {
-		if err := s.backend.VNFWritesReady(existing.Type); err != nil {
-			return store.VNF{}, unavailableError(err.Error())
-		}
-	}
-	updated := existing
-	updated.Name = name
-	updated.Config = config
-	updated.Enabled = enabled
-	if existing.Type == store.VNFTypeNAT44 {
-		if err := s.backend.StopNAT44(ctx, existing); err != nil {
-			return store.VNF{}, internalError(fmt.Errorf("could not stop NAT44: %w", err))
-		}
-		updated.Enabled = false
-		updated.TapSwIfIndex = 0
-		updated.TapHostName = ""
-		if enabled {
-			activated, err := s.backend.ActivateNAT44(ctx, updated)
-			if err != nil {
-				_, _ = s.store.UpdateVNF(ctx, existing.ID, updated)
-				return store.VNF{}, internalError(fmt.Errorf("could not start NAT44: %w", err))
-			}
-			return activated, nil
-		}
-		saved, err := s.store.UpdateVNF(ctx, existing.ID, updated)
-		if err != nil {
-			return store.VNF{}, storeError(err)
-		}
-		return saved, nil
-	}
-	if existing.Enabled || existing.TapSwIfIndex > 0 {
-		if err := s.backend.StopVNF(ctx, existing, false); err != nil {
-			return store.VNF{}, internalError(fmt.Errorf("could not stop VNF: %w", err))
-		}
-		updated.TapSwIfIndex = 0
-		updated.TapHostName = ""
-	}
-	if enabled {
-		activated, err := s.backend.ActivateVNF(ctx, updated)
-		if err != nil {
-			updated.Enabled = false
-			updated.TapSwIfIndex = 0
-			updated.TapHostName = ""
-			_, _ = s.store.UpdateVNF(ctx, existing.ID, updated)
-			return store.VNF{}, internalError(fmt.Errorf("could not start VNF: %w", err))
-		}
-		return activated, nil
-	}
-	saved, err := s.store.UpdateVNF(ctx, existing.ID, updated)
-	if err != nil {
-		return store.VNF{}, storeError(err)
-	}
-	return saved, nil
-}
-
-func (s *Service) DeleteVNF(ctx context.Context, request *rookeryv1.DeleteVNFRequest) error {
-	s.resourceMu.Lock()
-	defer s.resourceMu.Unlock()
-	vnf, err := s.store.GetVNF(ctx, request.GetId())
-	if err != nil {
-		if errors.Is(err, store.ErrVNFNotFound) {
-			return &VNFError{Status: http.StatusNotFound, Message: "vnf not found"}
-		}
-		return internalError(err)
-	}
-	if vnf.Type == store.VNFTypeDNS {
-		vnfs, err := s.store.ListVNFs(ctx, nil)
-		if err != nil {
-			return internalError(err)
-		}
-		for _, item := range vnfs {
-			if item.Config.DNSVNFID == vnf.ID {
-				return &VNFError{Status: http.StatusConflict, Message: fmt.Sprintf("DNS VNF %s is used by DHCP VNF %s", vnf.Name, item.Name)}
-			}
-		}
-	}
-	var stopErr error
-	if vnf.Type == store.VNFTypeNAT44 {
-		stopErr = s.backend.StopNAT44(ctx, vnf)
-	} else {
-		stopErr = s.backend.StopVNF(ctx, vnf, true)
-	}
-	if stopErr != nil {
-		return internalError(fmt.Errorf("could not stop VNF: %w", stopErr))
-	}
-	if err := s.store.DeleteVNF(ctx, vnf.ID); err != nil {
-		if errors.Is(err, store.ErrVNFNotFound) {
-			return &VNFError{Status: http.StatusNotFound, Message: "vnf not found"}
-		}
-		return internalError(err)
-	}
-	if vnf.Type == store.VNFTypeNAT44 {
-		_ = s.backend.CleanupNetworkBVIAfterNATDelete(ctx, vnf.NetworkID)
-	}
-	return nil
-}
-
-func (s *Service) RestartVNF(ctx context.Context, request *rookeryv1.RestartVNFRequest) (store.VNF, error) {
-	s.resourceMu.Lock()
-	defer s.resourceMu.Unlock()
-	vnf, err := s.store.GetVNF(ctx, request.GetId())
-	if err != nil {
-		if errors.Is(err, store.ErrVNFNotFound) {
-			return store.VNF{}, &VNFError{Status: http.StatusNotFound, Message: "vnf not found"}
-		}
-		return store.VNF{}, internalError(err)
-	}
-	if err := s.backend.VNFWritesReady(vnf.Type); err != nil {
-		return store.VNF{}, unavailableError(err.Error())
-	}
-	var stopErr error
-	if vnf.Type == store.VNFTypeNAT44 {
-		stopErr = s.backend.StopNAT44(ctx, vnf)
-	} else {
-		stopErr = s.backend.StopVNF(ctx, vnf, false)
-	}
-	if stopErr != nil {
-		return store.VNF{}, internalError(fmt.Errorf("could not stop VNF: %w", stopErr))
-	}
-	vnf.Enabled = true
-	vnf.TapSwIfIndex = 0
-	vnf.TapHostName = ""
-	var activated store.VNF
-	if vnf.Type == store.VNFTypeNAT44 {
-		activated, err = s.backend.ActivateNAT44(ctx, vnf)
-	} else {
-		activated, err = s.backend.ActivateVNF(ctx, vnf)
-	}
-	if err != nil {
-		vnf.Enabled = false
-		_, _ = s.store.UpdateVNF(ctx, vnf.ID, vnf)
-		return store.VNF{}, internalError(fmt.Errorf("could not restart VNF: %w", err))
-	}
-	return activated, nil
-}
-
-func storeError(err error) error {
-	switch {
-	case errors.Is(err, store.ErrVNFNameTaken):
-		return conflictError("a VNF with that name already exists")
-	case errors.Is(err, store.ErrVNFNotFound):
-		return &VNFError{Status: http.StatusNotFound, Message: "vnf not found"}
-	default:
-		return internalError(err)
-	}
-}
-
+// networkInputError wraps message in a NetworkError with status 400 Bad Request.
 func networkInputError(message string) error {
 	return &NetworkError{Status: http.StatusBadRequest, Message: message}
 }
 
+// CreateNetwork validates the name and CIDRs, allocates a VPP bridge domain,
+// and creates the network record. Per-network VNF preparation runs last; its
+// failure rolls back the record, bridge domain, BVI, and route tables.
 func (s *Service) CreateNetwork(ctx context.Context, name, ipv4CIDR, ipv6CIDR string) (store.Network, error) {
 	name = strings.TrimSpace(name)
 	switch {
@@ -464,6 +241,10 @@ func (s *Service) CreateNetwork(ctx context.Context, name, ipv4CIDR, ipv6CIDR st
 	return prepared, nil
 }
 
+// DeleteNetwork removes a network and its VPP state, refusing when virtual
+// interfaces or bridge-domain pipes still reference it. It stops the network's
+// VNFs and deletes taps, BVI, route tables, and the bridge domain before
+// removing the record.
 func (s *Service) DeleteNetwork(ctx context.Context, id int64) error {
 	s.resourceMu.Lock()
 	defer s.resourceMu.Unlock()

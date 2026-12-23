@@ -135,8 +135,12 @@ type VNFManager interface {
 	Start(ctx context.Context, vnf store.VNF, hostIf string) error
 	StartMemif(ctx context.Context, vnf store.VNF, socketPath string, ifID uint32) error
 	StartShared(ctx context.Context, vnf store.VNF, socketPath string, ifID uint32, address, ipv6Address string) error
-	Stop(ctx context.Context, vnfID int64, removeLeases bool) error
-	Running(ctx context.Context, vnfID int64) bool
+	Stop(ctx context.Context, vnf store.VNF, removeLeases bool) error
+	Running(ctx context.Context, vnf store.VNF) bool
+	// ReloadVNF swaps the running runtime's configuration in place, keeping the
+	// process, listener, and lease file. It returns nil when the runtime is not
+	// running; the VNF then stays degraded until the next start.
+	ReloadVNF(ctx context.Context, vnf store.VNF) error
 	Leases(ctx context.Context, vnfID int64) ([]store.VNFLease, error)
 	RemoveLeases(ctx context.Context, vnfID int64, clientIDs []string) (int, error)
 	DNSRecords(ctx context.Context, vnfID int64) ([]host.DNSRecordView, error)
@@ -163,8 +167,12 @@ type Server struct {
 	natMu      sync.Mutex
 	natRunning map[int64]bool
 
-	vnfSpecsMu     sync.Mutex
-	vnfSpecsSynced bool
+	vnfSpecsMu       sync.Mutex
+	vnfSpecsSynced   bool
+	pendingVNFMu     sync.Mutex
+	pendingVNFResync map[int64]struct{}
+	resyncMu         sync.Mutex
+	resyncing        bool
 
 	memifDHCP bool
 	memifDir  string
@@ -179,6 +187,13 @@ type Server struct {
 	fleetController fleet.Reconciler
 	fleetEpoch      atomic.Uint64
 	fleetReady      atomic.Bool
+
+	autostartConfigured bool
+	autostartBatchSize  int
+	autostartBatchDelay time.Duration
+	autostartStateMu    sync.Mutex
+	autostartRunning    bool
+	autostartPending    bool
 
 	// resourceMu serializes host provisioning (disks, bridge domains, vhost
 	// interfaces) with VM attachment so resources cannot be removed mid-operation.
@@ -238,6 +253,8 @@ func (s *Server) SetVPPSocket(socket string) {
 	s.vppSocket = socket
 }
 
+// newServer builds a Server from the injected dependencies and initializes the
+// NAT44 running map, leaving the HTTP handler for the caller to install.
 func newServer(st *store.Store, ready Readiness, disks DiskProvisioner, vms VMController, networks NetworkProvisioner, vnfs VNFManager, nat NAT44Provisioner, logger zerolog.Logger) *Server {
 	return &Server{store: st, readiness: ready, disks: disks, vms: vms, networks: networks, vnfs: vnfs, nat: nat, logger: logger, natRunning: make(map[int64]bool)}
 }
@@ -250,7 +267,7 @@ func New(st *store.Store, ready Readiness, disks DiskProvisioner, vms VMControll
 	return s
 }
 
-// ServeHTTP implements http.Handler.
+// ServeHTTP delegates API requests to the server's configured handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.handler.ServeHTTP(w, r)
 }
@@ -265,11 +282,15 @@ func redactRequestPath(path string) string {
 	return path
 }
 
+// internalError logs the request with its redacted path and replies with a
+// generic 500 so internal details are not exposed to the client.
 func (s *Server) internalError(w http.ResponseWriter, r *http.Request, err error) {
 	s.logger.Error().Str("method", r.Method).Str("path", redactRequestPath(r.URL.Path)).Err(err).Msg("request failed")
 	writeError(w, http.StatusInternalServerError, "internal server error")
 }
 
+// writeJSON sets the JSON content type, writes the status code, and encodes
+// payload; encode errors after the header are ignored.
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
@@ -280,6 +301,8 @@ type errorResponse struct {
 	Error string `json:"error"`
 }
 
+// writeError sends message in the standard JSON error envelope with the given
+// HTTP status.
 func writeError(w http.ResponseWriter, status int, message string) {
 	writeJSON(w, status, errorResponse{Error: message})
 }
@@ -290,6 +313,9 @@ func SecurityHeaders(next http.Handler) http.Handler {
 	return securityHeaders(next)
 }
 
+// securityHeaders applies the CSP, frame, referrer, and content-type headers,
+// allowing inline styles only for the standalone LightVM console page, where
+// xterm.js needs them.
 func securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		styleSource := "'self'"
@@ -317,6 +343,8 @@ type responseRecorder struct {
 	bytes  int
 }
 
+// WriteHeader records the first status code and forwards it; later calls are
+// ignored so the logged status matches the wire status.
 func (r *responseRecorder) WriteHeader(status int) {
 	if r.status != 0 {
 		return
@@ -325,6 +353,8 @@ func (r *responseRecorder) WriteHeader(status int) {
 	r.ResponseWriter.WriteHeader(status)
 }
 
+// Write counts the bytes written and records an implicit 200 when no status was
+// set yet.
 func (r *responseRecorder) Write(p []byte) (int, error) {
 	if r.status == 0 {
 		r.status = http.StatusOK
@@ -334,6 +364,7 @@ func (r *responseRecorder) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// Unwrap exposes the wrapped ResponseWriter for http.ResponseController.
 func (r *responseRecorder) Unwrap() http.ResponseWriter {
 	return r.ResponseWriter
 }
@@ -357,6 +388,8 @@ func (r *responseRecorder) Flush() {
 	}
 }
 
+// logRequests wraps next with a response recorder and emits one info log per
+// request with method, redacted path, status, bytes, and duration.
 func (s *Server) logRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -378,6 +411,8 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 	})
 }
 
+// recoverPanic converts handler panics into a logged 500 response, re-panicking
+// http.ErrAbortHandler so deliberate streamed aborts stay silent.
 func (s *Server) recoverPanic(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {

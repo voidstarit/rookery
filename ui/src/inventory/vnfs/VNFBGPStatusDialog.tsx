@@ -1,16 +1,25 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { api } from "../../shared/api";
-import type { VNF, VNFBGPStatus } from "../types";
+import type { BGPVNF, VNFBGPStatus } from "../types";
 
 type VNFBGPStatusDialogProps = {
-  vnf: VNF;
+  vnf: BGPVNF;
   onClose: () => void;
 };
 
+/**
+ * sessionLabel turns a BGP session-state constant such as SESSION_STATE_ESTABLISHED into a
+ * lower-case label like established.
+ */
 function sessionLabel(state: string): string {
   return state.replace(/^SESSION_STATE_/, "").toLowerCase();
 }
 
+/**
+ * VNFBGPStatusDialog renders a modal BGP monitor for one VNF with its session state and the
+ * advertised and received prefixes. It fetches /api/bgp-vnfs/{id}/status on mount and on Refresh,
+ * surfaces load errors in a banner, and closes on the backdrop or Close button.
+ */
 export function VNFBGPStatusDialog({ vnf, onClose }: VNFBGPStatusDialogProps) {
   const [status, setStatus] = useState<VNFBGPStatus | null>(null);
   const [error, setError] = useState("");
@@ -20,7 +29,7 @@ export function VNFBGPStatusDialog({ vnf, onClose }: VNFBGPStatusDialogProps) {
   const load = async () => {
     setLoading(true);
     try {
-      const data = await api<VNFBGPStatus>(`/api/vnfs/${vnf.id}/bgp`);
+      const data = await api<VNFBGPStatus>(`/api/bgp-vnfs/${vnf.id}/status`);
       setStatus(data);
       setError("");
     } catch (err) {
@@ -69,8 +78,8 @@ export function VNFBGPStatusDialog({ vnf, onClose }: VNFBGPStatusDialogProps) {
       </header>
 
       <p class="dialog-lede">
-        {vnf.network_name || "network"} · local AS {vnf.config.local_as || "—"} · peer AS{" "}
-        {vnf.config.peer_as || "—"}
+        {vnf.network_name || "network"} · local AS {vnf.local_as || "—"} · peer AS{" "}
+        {vnf.peer_as || "—"}
       </p>
 
       {error ? (
@@ -86,7 +95,7 @@ export function VNFBGPStatusDialog({ vnf, onClose }: VNFBGPStatusDialogProps) {
               {stateLabel}
             </span>
             <span class="bgp-peer">
-              peer {status.peer_address || vnf.config.peer_ip || "—"}
+              peer {status.peer_address || vnf.peer_ip || "—"}
               {status.peer_as ? ` · AS${status.peer_as}` : ""}
             </span>
             <span class="bgp-local">local AS{status.local_as || "—"}</span>

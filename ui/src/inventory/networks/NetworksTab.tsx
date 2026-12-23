@@ -9,9 +9,13 @@ import type {
   ACLDirectionCounters,
   ACLInterfaceCounters,
   ACLRuleCounter,
+  BGPVNFRecord,
+  DHCPVNFRecord,
+  DNSVNFRecord,
   HostInterface,
   HostTap,
   InterfaceCounters,
+  NAT44VNFRecord,
   Network,
   NetworkPipe,
   StatusResponse,
@@ -21,6 +25,7 @@ import type {
   VPPGraph,
   RouteTable,
 } from "../types";
+import { mergeVNFs } from "../vnfs/format";
 import { ACLDialog } from "./ACLDialog";
 import { AttachDialog } from "./AttachDialog";
 import { HostTapDialog } from "./HostTapDialog";
@@ -40,10 +45,18 @@ import { VPPGraphView } from "./VPPGraph";
 import { aclAssignments, formatACLRuleText } from "./acl";
 import { navigate, useRoute } from "../router";
 
+/**
+ * pipeEndpointName formats the Linux interface name for one end of a VPP pipe pair as
+ * pipe<instance>.<endpoint>.
+ */
 function pipeEndpointName(pipe: NetworkPipe, endpoint: 0 | 1): string {
   return `pipe${pipe.instance}.${endpoint}`;
 }
 
+/**
+ * formatDate renders a timestamp as a medium date and short local time, returning an em dash for
+ * missing or unparsable values.
+ */
 function formatDate(value: string | undefined): string {
   if (!value) {
     return "—";
@@ -55,8 +68,10 @@ function formatDate(value: string | undefined): string {
   return date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
-// Whole-number byte formatting for the live traffic columns; decimals like
-// "1.5 KB/s" are dropped so the values stay easy to scan.
+/**
+ * formatWholeBytes formats a byte count as a whole-number B, KB, MB, or GB string for the live
+ * traffic columns, truncating fractions and coercing non-numeric values to zero.
+ */
 function formatWholeBytes(bytes: number): string {
   const value = Math.trunc(Number(bytes) || 0);
   if (value >= 1024 ** 3) {
@@ -95,6 +110,11 @@ const SECTIONS: Array<{ id: Section; label: string }> = [
   { id: "troubleshoot", label: "Troubleshoot" },
 ];
 
+/**
+ * NetworksTab renders the network inventory with sections for host interfaces and taps, networks,
+ * pipes, virtual interfaces, ACLs, route tables, and troubleshooting. It loads data on mount, polls
+ * interface counters while visible, and refreshes on rookery:* window events.
+ */
 export function NetworksTab() {
   const [networks, setNetworks] = useState<Network[]>([]);
   const [networkPipes, setNetworkPipes] = useState<NetworkPipe[]>([]);
@@ -504,12 +524,22 @@ export function NetworksTab() {
   };
 
   const loadVNFs = async () => {
-    try {
-      const data = await api<VNF[]>("/api/vnfs");
-      setData({ vnfs: Array.isArray(data) ? data : [] });
-    } catch {
-      setData({ vnfs: [] });
-    }
+    const [dhcpResult, dnsResult, nat44Result, bgpResult] = await Promise.allSettled([
+      api<DHCPVNFRecord[]>("/api/dhcp-vnfs"),
+      api<DNSVNFRecord[]>("/api/dns-vnfs"),
+      api<NAT44VNFRecord[]>("/api/nat44-vnfs"),
+      api<BGPVNFRecord[]>("/api/bgp-vnfs"),
+    ]);
+    const values = <T,>(result: PromiseSettledResult<T[]>): T[] =>
+      result.status === "fulfilled" && Array.isArray(result.value) ? result.value : [];
+    setData({
+      vnfs: mergeVNFs(
+        values(dhcpResult),
+        values(dnsResult),
+        values(nat44Result),
+        values(bgpResult)
+      ),
+    });
   };
 
   const loadStatus = async () => {

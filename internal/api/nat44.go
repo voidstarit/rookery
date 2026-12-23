@@ -12,6 +12,10 @@ import (
 	"github.com/voidstarit/rookery/internal/store"
 )
 
+// activateNAT44 provisions NAT44 for a VNF: it validates the gateway against the
+// network BVI, creates the outside host interface and BVI, applies NAT44 and
+// static DNAT mappings, and rebinds DHCPv4 VNFs on the network. Partial VPP
+// state and the recorded BVI are rolled back when a step fails.
 func (s *Server) activateNAT44(ctx context.Context, vnf store.VNF) (store.VNF, error) {
 	if s.nat == nil {
 		return vnf, errors.New("NAT44 runtime is not configured")
@@ -91,10 +95,9 @@ func (s *Server) activateNAT44(ctx context.Context, vnf store.VNF) (store.VNF, e
 		return vnf, err
 	}
 
-	vnf.Enabled = true
 	vnf.TapSwIfIndex = 0
 	vnf.TapHostName = ""
-	updated, err := s.store.UpdateVNF(ctx, vnf.ID, vnf)
+	updated, err := s.persistVNFActivation(ctx, vnf, "", "", false)
 	if err != nil {
 		_ = s.nat.RemoveNAT44StaticMappings(ctx, outside, vnf.ID)
 		_ = s.nat.RemoveNAT44(ctx, bviName, outside, vnf.Config.NAT44Pool)
@@ -104,6 +107,9 @@ func (s *Server) activateNAT44(ctx context.Context, vnf store.VNF) (store.VNF, e
 	return updated, nil
 }
 
+// stopNAT44 removes a NAT44 VNF's static mappings and NAT44 configuration and
+// marks it not running, returning early when the NAT runtime is unconfigured or
+// the network no longer exists.
 func (s *Server) stopNAT44(ctx context.Context, vnf store.VNF) error {
 	if s.nat == nil {
 		return nil
@@ -172,6 +178,9 @@ func (s *Server) cleanupNetworkBVIAfterNATDelete(ctx context.Context, networkID 
 	return nil
 }
 
+// recordHostInterface upserts a host interface takeover record for nic with VPP
+// name host-<nic>, filling in the sw_if_index when VPP reports it; a store
+// failure is logged rather than returned.
 func (s *Server) recordHostInterface(ctx context.Context, nic, purpose string) {
 	nic = strings.TrimSpace(nic)
 	if nic == "" || s.store == nil {
@@ -193,6 +202,10 @@ func (s *Server) recordHostInterface(ctx context.Context, nic, purpose string) {
 	}
 }
 
+// configureDHCPv4ForNAT rebinds every DHCPv4 VNF on network to the NAT gateway
+// and the service address after it, restarting enabled VNFs whose configuration
+// changed. It fails when a DHCP range falls outside the NAT subnet or contains
+// the service address.
 func (s *Server) configureDHCPv4ForNAT(ctx context.Context, network store.Network, natGateway string) error {
 	vnfs, err := s.store.ListVNFsByNetwork(ctx, network.ID)
 	if err != nil {
@@ -224,11 +237,13 @@ func (s *Server) configureDHCPv4ForNAT(ctx context.Context, network store.Networ
 		if bytesCompareIPv4(start, bindIP) <= 0 && bytesCompareIPv4(end, bindIP) >= 0 {
 			return fmt.Errorf("DHCPv4 VNF %s range cannot include the NAT service address %s", vnf.Name, bindIP)
 		}
-		changed := vnf.Config.Gateway != natGateway || vnf.Config.BindIP != bindCIDR
+		previousGateway := vnf.Config.Gateway
+		previousBind := vnf.Config.BindIP
+		changed := previousGateway != natGateway || previousBind != bindCIDR
 		vnf.Config.Gateway = natGateway
 		vnf.Config.BindIP = bindCIDR
 		if !changed {
-			if vnf.Enabled && !s.vnfs.Running(ctx, vnf.ID) {
+			if vnf.Enabled && !s.vnfs.Running(ctx, vnf) {
 				if vnf.TapHostName != "" {
 					if err := s.vnfs.Start(ctx, vnf, vnf.TapHostName); err == nil {
 						continue
@@ -241,26 +256,34 @@ func (s *Server) configureDHCPv4ForNAT(ctx context.Context, network store.Networ
 			continue
 		}
 
-		if vnf.Enabled {
-			if err := s.stopVNF(ctx, vnf, false); err != nil {
-				return fmt.Errorf("stop DHCPv4 VNF %s for NAT: %w", vnf.Name, err)
-			}
-			vnf.TapSwIfIndex = 0
-			vnf.TapHostName = ""
-		}
-		saved, err := s.store.UpdateVNF(ctx, vnf.ID, vnf)
-		if err != nil {
+		// A derived gateway/bind change reloads the running DHCP runtime; it does
+		// not remove the client state.
+		if err := s.store.SetDHCPVNFNetworkBindings(ctx, vnf.ID, natGateway, bindCIDR); err != nil {
 			return fmt.Errorf("save DHCPv4 VNF %s for NAT: %w", vnf.Name, err)
 		}
-		if saved.Enabled {
-			if _, err := s.activateVNF(ctx, saved); err != nil {
-				return fmt.Errorf("restart DHCPv4 VNF %s for NAT: %w", vnf.Name, err)
-			}
+		if !vnf.Enabled {
+			continue
+		}
+		// A degraded DHCPv4 runtime cannot reload; the persisted bindings are
+		// used by the next start, and NAT44 must not fail because of it.
+		if !s.vnfs.Running(ctx, vnf) {
+			continue
+		}
+		reloaded, err := s.store.GetVNF(ctx, vnf.ID)
+		if err != nil {
+			return fmt.Errorf("read DHCPv4 VNF %s for NAT: %w", vnf.Name, err)
+		}
+		if err := s.vnfs.ReloadVNF(ctx, reloaded); err != nil {
+			restoreErr := s.store.SetDHCPVNFNetworkBindings(ctx, vnf.ID, previousGateway, previousBind)
+			return fmt.Errorf("reload DHCPv4 VNF %s for NAT: %w; restore bindings: %v", vnf.Name, err, restoreErr)
 		}
 	}
 	return nil
 }
 
+// nextIPv4CIDR returns the address immediately after gateway, in the same
+// subnet, as a CIDR for the NAT service bind address. It rejects non-IPv4
+// gateways, prefixes shorter than /30, and subnets without a usable address.
 func nextIPv4CIDR(gatewayCIDR string) (string, error) {
 	gateway, subnet, err := net.ParseCIDR(gatewayCIDR)
 	if err != nil {
@@ -286,6 +309,8 @@ func nextIPv4CIDR(gatewayCIDR string) (string, error) {
 	return fmt.Sprintf("%s/%d", ip.String(), ones), nil
 }
 
+// vnfTapCIDR returns the address a VNF should bind on its tap: the local IP for
+// BGP, otherwise the trimmed bind IP, falling back to the gateway.
 func vnfTapCIDR(vnf store.VNF) string {
 	if vnf.Type == store.VNFTypeBGP {
 		return strings.TrimSpace(vnf.Config.LocalIP)

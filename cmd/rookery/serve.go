@@ -34,6 +34,10 @@ import (
 	"github.com/voidstarit/rookery/internal/vnfd"
 )
 
+// runServe loads configuration, opens the store, and starts the HTTP, gRPC,
+// gateway, and mTLS listeners plus background workers. It blocks until a
+// listener fails or a signal arrives, then shuts down gracefully; setup errors
+// return before listening.
 func runServe(args []string) error {
 	file, err := config.Load(config.Path(args))
 	if err != nil {
@@ -46,6 +50,14 @@ func runServe(args []string) error {
 	checkIntervalDefault, err := config.Duration(apiCfg.CheckInterval, 10*time.Second)
 	if err != nil {
 		return err
+	}
+	autostartBatchDelayDefault, err := config.Duration(apiCfg.AutostartBatchDelay, api.DefaultAutostartBatchDelay)
+	if err != nil {
+		return err
+	}
+	autostartBatchSizeDefault := api.DefaultAutostartBatchSize
+	if apiCfg.AutostartBatchSize != nil {
+		autostartBatchSizeDefault = *apiCfg.AutostartBatchSize
 	}
 
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
@@ -61,6 +73,8 @@ func runServe(args []string) error {
 	dhcpTransport := fs.String("dhcp-transport", config.EnvString(apiCfg.DHCPTransport, "ROOKERY_DHCP_TRANSPORT", "memif"), "DHCP VNF transport: memif or tap")
 	vnfAddr := fs.String("vnf-addr", config.EnvString(apiCfg.VNFAddr, "ROOKERY_VNF_ADDR", "unix:///run/rookery/vnfs.sock"), "VNF daemon control address (unix:///path or tcp://host:port)")
 	checkInterval := fs.Duration("check-interval", checkIntervalDefault, "readiness check interval")
+	autostartBatchSizeValue := fs.String("autostart-batch-size", config.EnvDefault("ROOKERY_AUTOSTART_BATCH_SIZE", strconv.Itoa(autostartBatchSizeDefault)), "desired-running VMs and LightVMs started per autostart batch")
+	autostartBatchDelayValue := fs.String("autostart-batch-delay", config.EnvDefault("ROOKERY_AUTOSTART_BATCH_DELAY", autostartBatchDelayDefault.String()), "wait between autostart batches (0 disables)")
 	qemuBin := fs.String("qemu-bin", config.EnvString(apiCfg.QEMUBin, "ROOKERY_QEMU_BIN", qemu.DefaultBinary), "QEMU system emulator binary")
 	runDir := fs.String("run-dir", config.EnvString(apiCfg.RunDir, "ROOKERY_RUN_DIR", qemu.DefaultRunDir), "directory for QEMU pid files and VNC sockets")
 	lightvmDir := fs.String("lightvm-dir", config.EnvString(apiCfg.LightVMDir, "ROOKERY_LIGHTVM_DIR", lightvm.DefaultDir), "directory for uploaded LightVM kernels and initramfs files")
@@ -94,6 +108,14 @@ func runServe(args []string) error {
 	}
 	if *checkInterval <= 0 {
 		return errors.New("-check-interval must be positive")
+	}
+	autostartBatchSize, err := strconv.Atoi(strings.TrimSpace(*autostartBatchSizeValue))
+	if err != nil || autostartBatchSize < 1 {
+		return fmt.Errorf("-autostart-batch-size must be a positive integer, got %q", *autostartBatchSizeValue)
+	}
+	autostartBatchDelay, err := time.ParseDuration(strings.TrimSpace(*autostartBatchDelayValue))
+	if err != nil || autostartBatchDelay < 0 {
+		return fmt.Errorf("-autostart-batch-delay must be a non-negative duration, got %q", *autostartBatchDelayValue)
 	}
 
 	vg, thinPool, vppSocket, err := hostCfg.resolve()
@@ -185,6 +207,7 @@ func runServe(args []string) error {
 	startPlanner := vmstart.NewPlanner(st, storageRegistry)
 	diskReclaimer := storage.NewReclaimer(st, storageRegistry, logger)
 	apiServer := api.New(st, manager, diskRunner, qemuRunner, networkRunner, vnfClient, networkRunner, logger)
+	apiServer.ConfigureAutostartBudget(autostartBatchSize, autostartBatchDelay)
 	apiServer.ConfigureStartPlanner(startPlanner)
 	lightvmStorage, err := lightvm.NewStorage(*lightvmDir, lightvm.DefaultMaxUploadBytes)
 	if err != nil {
@@ -379,6 +402,8 @@ func runServe(args []string) error {
 		Str("vnf_backend", "coredhcp").
 		Float64("rate_limit_rps", rateLimit).
 		Str("rate_limit_scope", "path").
+		Int("autostart_batch_size", autostartBatchSize).
+		Dur("autostart_batch_delay", autostartBatchDelay).
 		Str("dhcp_transport", transport).
 		Msg("rookery API listening")
 
@@ -410,6 +435,8 @@ func runServe(args []string) error {
 	return nil
 }
 
+// httpURL renders a listen address as a clickable local URL, treating a leading
+// colon as localhost.
 func httpURL(addr string) string {
 	if strings.HasPrefix(addr, ":") {
 		return "http://localhost" + addr

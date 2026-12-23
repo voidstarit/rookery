@@ -373,7 +373,7 @@ LightVMs.
 
 ### 2. Data Model
 
-Migration `internal/store/migrations/0061_lightvm_templates_and_groups.sql` adds
+Migration `internal/store/migrations/0062_lightvm_templates_and_groups.sql` adds
 four tables and three nullable ownership columns.
 
 ```mermaid
@@ -1515,7 +1515,7 @@ Phase check: `make proto-generate`, `make proto-compile`, `make proto-check`,
 
 | File | Action | Changes |
 | --- | --- | --- |
-| `internal/store/migrations/0061_lightvm_templates_and_groups.sql` | Create | Four tables; ownership columns; partial unique index; force flag. |
+| `internal/store/migrations/0062_lightvm_templates_and_groups.sql` | Create | Four tables; ownership columns; partial unique index; force flag. |
 | `internal/store/lightvm_templates.go` | Create | Template/version models; create v1, metadata update, delete, list/get, version create/list/get, latest id, JSON, errors. |
 | `internal/store/lightvm_groups.go` | Create | Group/member CRUD; tracked-count + expected-version intent; owner lookups; states; retry fields; counts/converged; delete/force; repair helpers. |
 | `internal/store/lightvms.go` | Modify | Add `GroupMemberID`, `GroupID`, `GroupName`; selects/inserts/scans; owner lookup; membership join; attach ownership guards; keep UUID string IDs. |

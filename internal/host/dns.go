@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
@@ -22,11 +23,14 @@ import (
 	"github.com/voidstarit/rookery/internal/store"
 )
 
-const dnsListenPort = 53
+const (
+	dnsListenPort         = 53
+	maxDNSCNAMEAnswerHops = 16
+)
 
 type sharedDNS struct {
 	vnfID        int64
-	handler      *dnsHandler
+	handler      atomic.Pointer[dnsHandler]
 	udpServer    *dns.Server
 	tcpServer    *dns.Server
 	udpConn      *gonet.UDPConn
@@ -39,12 +43,25 @@ type sharedDNS struct {
 	closeOnce    sync.Once
 }
 
+// current returns the handler currently serving DNS requests.
+func (s *sharedDNS) current() *dnsHandler {
+	return s.handler.Load()
+}
+
+// ServeDNS dispatches a request to the current handler, so a reload can swap
+// the record/forwarder handler without replacing the listener.
+func (s *sharedDNS) ServeDNS(writer dns.ResponseWriter, request *dns.Msg) {
+	if handler := s.current(); handler != nil {
+		handler.ServeDNS(writer, request)
+	}
+}
+
 // addDNS starts a DNS server on the shared network stack. The endpoint is
 // reachable at the network service address (.2) on UDP and TCP port 53.
 func (n *sharedNetwork) addDNS(vnf store.VNF) error {
-	handler := newDNSHandler(vnf.Config)
-	if handler == nil {
-		return errors.New("DNS configuration is invalid")
+	handler, err := buildDNSHandler(vnf.Config)
+	if err != nil {
+		return err
 	}
 	handler.vnfID = vnf.ID
 	handler.networkID = n.networkID
@@ -111,18 +128,18 @@ func (n *sharedNetwork) addDNS(vnf store.VNF) error {
 
 	component := &sharedDNS{
 		vnfID:        vnf.ID,
-		handler:      handler,
 		udpConn:      udpConn,
 		tcpListener:  tcpListener,
 		udpConn6:     udpConn6,
 		tcpListener6: tcpListener6,
 		done:         make(chan struct{}),
 	}
-	component.udpServer = &dns.Server{PacketConn: udpConn, Handler: handler, UDPSize: 4096}
-	component.tcpServer = &dns.Server{Listener: tcpListener, Handler: handler}
+	component.handler.Store(handler)
+	component.udpServer = &dns.Server{PacketConn: udpConn, Handler: component, UDPSize: 4096}
+	component.tcpServer = &dns.Server{Listener: tcpListener, Handler: component}
 	if udpConn6 != nil {
-		component.udpServer6 = &dns.Server{PacketConn: udpConn6, Handler: handler, UDPSize: 4096}
-		component.tcpServer6 = &dns.Server{Listener: tcpListener6, Handler: handler}
+		component.udpServer6 = &dns.Server{PacketConn: udpConn6, Handler: component, UDPSize: 4096}
+		component.tcpServer6 = &dns.Server{Listener: tcpListener6, Handler: component}
 	}
 
 	n.mu.Lock()
@@ -149,6 +166,9 @@ func (n *sharedNetwork) addDNS(vnf store.VNF) error {
 	return nil
 }
 
+// serve starts every non-nil UDP and TCP DNS server for the shared listener,
+// logging any failure other than a closed listener, and blocks until all of them
+// have stopped before closing done.
 func (s *sharedDNS) serve() {
 	var wg sync.WaitGroup
 	start := func(server *dns.Server, network string) {
@@ -171,6 +191,9 @@ func (s *sharedDNS) serve() {
 	close(s.done)
 }
 
+// close shuts down all DNS servers and closes their connections exactly once,
+// waiting up to vnfStopTimeout for serve to finish. It is safe to call
+// concurrently and ignores already-closed sockets.
 func (s *sharedDNS) close() {
 	s.closeOnce.Do(func() {
 		if s.udpServer != nil || s.tcpServer != nil || s.udpServer6 != nil || s.tcpServer6 != nil {
@@ -230,6 +253,10 @@ type dnsHandler struct {
 	forwarders []string
 }
 
+// newDNSHandler builds a handler from the VNF record configuration, grouping
+// records by canonical name and keeping wildcard records separate, longest suffix
+// first. When forwarding is enabled without explicit forwarders it adopts the
+// nameservers from /etc/resolv.conf and silently leaves the list empty on error.
 func newDNSHandler(config store.VNFConfig) *dnsHandler {
 	handler := &dnsHandler{
 		records: make(map[string][]store.DNSRecord, len(config.DNSRecords)),
@@ -265,6 +292,85 @@ func newDNSHandler(config store.VNFConfig) *dnsHandler {
 	return handler
 }
 
+// buildDNSHandler validates a proposed runtime configuration and builds the
+// handler that serves it.
+func buildDNSHandler(config store.VNFConfig) (*dnsHandler, error) {
+	if err := validateDNSConfig(config); err != nil {
+		return nil, err
+	}
+	return newDNSHandler(config), nil
+}
+
+// validateDNSConfig checks the static records of a proposed DNS runtime
+// configuration before a reload swaps them into a running listener.
+func validateDNSConfig(config store.VNFConfig) error {
+	for _, record := range config.DNSRecords {
+		name := strings.TrimSpace(record.Name)
+		if name == "" || name == "." {
+			return errors.New("DNS record name is required")
+		}
+		if _, ok := dns.IsDomainName(name); !ok {
+			return fmt.Errorf("invalid DNS record name %q", record.Name)
+		}
+		switch strings.ToUpper(strings.TrimSpace(record.Type)) {
+		case "A":
+			ip := net.ParseIP(strings.TrimSpace(record.Value))
+			if ip == nil || ip.To4() == nil {
+				return fmt.Errorf("DNS A record %q needs an IPv4 value", record.Name)
+			}
+		case "AAAA":
+			ip := net.ParseIP(strings.TrimSpace(record.Value))
+			if ip == nil || ip.To4() != nil {
+				return fmt.Errorf("DNS AAAA record %q needs an IPv6 value", record.Name)
+			}
+		case "CNAME", "PTR":
+			if _, ok := dns.IsDomainName(strings.TrimSpace(record.Value)); !ok {
+				return fmt.Errorf("DNS %s record %q needs a domain value", record.Type, record.Name)
+			}
+		case "TXT":
+		default:
+			return fmt.Errorf("unsupported DNS record type %q", record.Type)
+		}
+	}
+	return nil
+}
+
+// reloadDNS swaps the record and forwarder handler behind a running shared DNS
+// listener. The listener, the handler identity, and lease-derived dynamic
+// records survive; a failed validation leaves the previous handler serving.
+func (n *sharedNetwork) reloadDNS(vnf store.VNF) error {
+	n.mu.Lock()
+	component := n.dns
+	n.mu.Unlock()
+	if component == nil {
+		return errors.New("DNS VNF is not running")
+	}
+	if component.vnfID != vnf.ID {
+		return fmt.Errorf("shared network %d serves DNS VNF %d, not %d", n.networkID, component.vnfID, vnf.ID)
+	}
+	next, err := buildDNSHandler(vnf.Config)
+	if err != nil {
+		return err
+	}
+	next.vnfID = vnf.ID
+	next.networkID = n.networkID
+	if current := component.current(); current != nil {
+		current.mu.RLock()
+		dynamic := make(map[string][]dnsDynamicRecord, len(current.dynamic))
+		for name, records := range current.dynamic {
+			dynamic[name] = append([]dnsDynamicRecord(nil), records...)
+		}
+		current.mu.RUnlock()
+		next.dynamic = dynamic
+	}
+	component.handler.Store(next)
+	return nil
+}
+
+// ServeDNS answers one DNS request: malformed or multi-question queries get
+// FORMERR, non-INET classes and zone transfers are REFUSED, local and wildcard
+// records are answered authoritatively, and unmatched names are NXDOMAIN unless
+// forwarding is enabled, in which case failures become SERVFAIL.
 func (h *dnsHandler) ServeDNS(writer dns.ResponseWriter, request *dns.Msg) {
 	response := new(dns.Msg)
 	response.SetReply(request)
@@ -305,7 +411,11 @@ func (h *dnsHandler) ServeDNS(writer dns.ResponseWriter, request *dns.Msg) {
 	records, wildcard := h.lookup(name)
 	if len(records) > 0 {
 		response.Authoritative = true
-		h.answer(response, question, name, records, wildcard)
+		if !h.answer(request, response, question, name, records, wildcard) {
+			h.logResponse(writer, request, response, "servfail")
+			_ = writer.WriteMsg(response)
+			return
+		}
 		h.logResponse(writer, request, response, "local")
 		_ = writer.WriteMsg(response)
 		return
@@ -328,6 +438,8 @@ func (h *dnsHandler) ServeDNS(writer dns.ResponseWriter, request *dns.Msg) {
 	_ = writer.WriteMsg(forwarded)
 }
 
+// logResponse emits a trace-level log line describing a response's source,
+// rcode, answer count, and queried name when the request has one question.
 func (h *dnsHandler) logResponse(writer dns.ResponseWriter, request, response *dns.Msg, source string) {
 	event := log.Trace().
 		Int64("vnf_id", h.vnfID).
@@ -343,6 +455,9 @@ func (h *dnsHandler) logResponse(writer dns.ResponseWriter, request, response *d
 	event.Str("response", response.String()).Msg("DNS response")
 }
 
+// lookup returns the static and dynamic records for a canonical name, falling
+// back to the first matching wildcard. The boolean reports whether the records
+// came from a wildcard rather than an exact match.
 func (h *dnsHandler) lookup(name string) ([]store.DNSRecord, bool) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
@@ -424,6 +539,8 @@ func (h *dnsHandler) RemoveDynamic(source string) {
 	h.removeDynamicLocked(source)
 }
 
+// removeDynamicLocked drops every dynamic record owned by source, deleting map
+// entries that become empty. The caller must hold h.mu for writing.
 func (h *dnsHandler) removeDynamicLocked(source string) {
 	for name, records := range h.dynamic {
 		filtered := records[:0]
@@ -440,31 +557,106 @@ func (h *dnsHandler) removeDynamicLocked(source string) {
 	}
 }
 
-func (h *dnsHandler) answer(response *dns.Msg, question dns.Question, owner string, records []store.DNSRecord, wildcard bool) {
-	var cname *store.DNSRecord
-	for index := range records {
-		if records[index].Type == "CNAME" {
-			cname = &records[index]
-			break
-		}
-	}
-	if cname != nil && question.Qtype != dns.TypeCNAME && question.Qtype != dns.TypeANY {
-		response.Answer = append(response.Answer, dnsRecordRR(*cname, owner, wildcard))
-		targetRecords, targetWildcard := h.lookup(dns.CanonicalName(cname.Value))
-		for _, record := range targetRecords {
-			if recordQType(record.Type) == question.Qtype {
-				response.Answer = append(response.Answer, dnsRecordRR(record, cname.Value, targetWildcard))
+// answer appends the response records for owner. It follows a CNAME chain
+// through local records when the query asks for another type, forwards the
+// canonical target when forwarding is enabled, and stops at a terminal local
+// name or an unforwarded out-of-zone target. It returns false after setting
+// SERVFAIL for a CNAME loop or a failed target-forwarding attempt. Exact-name
+// and ANY queries return every record whose type matches the question.
+func (h *dnsHandler) answer(request, response *dns.Msg, question dns.Question, owner string, records []store.DNSRecord, wildcard bool) bool {
+	if question.Qtype == dns.TypeCNAME || question.Qtype == dns.TypeANY {
+		for _, record := range records {
+			if question.Qtype == dns.TypeANY || recordQType(record.Type) == question.Qtype {
+				response.Answer = append(response.Answer, dnsRecordRR(record, owner, wildcard))
 			}
 		}
-		return
+		return true
 	}
-	for _, record := range records {
-		if question.Qtype == dns.TypeANY || recordQType(record.Type) == question.Qtype {
-			response.Answer = append(response.Answer, dnsRecordRR(record, owner, wildcard))
+
+	currentOwner, currentWildcard := owner, wildcard
+	currentRecords := records
+	seen := map[string]struct{}{dns.CanonicalName(owner): {}}
+	for hop := 0; hop < maxDNSCNAMEAnswerHops; hop++ {
+		cname := findCNAME(currentRecords)
+		if cname == nil {
+			for _, record := range currentRecords {
+				if recordQType(record.Type) == question.Qtype {
+					response.Answer = append(response.Answer, dnsRecordRR(record, currentOwner, currentWildcard))
+				}
+			}
+			return true
 		}
+		response.Answer = append(response.Answer, dnsRecordRR(*cname, currentOwner, currentWildcard))
+		target := dns.CanonicalName(strings.TrimSpace(cname.Value))
+		if _, loop := seen[target]; loop {
+			response.Rcode = dns.RcodeServerFailure
+			return false
+		}
+		seen[target] = struct{}{}
+		targetRecords, targetWildcard := h.lookup(target)
+		if len(targetRecords) > 0 {
+			currentOwner, currentWildcard = target, targetWildcard
+			currentRecords = targetRecords
+			continue
+		}
+		if !h.forward {
+			return true
+		}
+		forwarded, err := h.forwardTarget(request, target, question.Qtype)
+		if err != nil || forwarded == nil {
+			response.Rcode = dns.RcodeServerFailure
+			return false
+		}
+		mergeForwardedResponse(response, forwarded)
+		return true
+	}
+	response.Rcode = dns.RcodeServerFailure
+	return false
+}
+
+// findCNAME returns the first CNAME record in records, or nil when none is
+// present.
+func findCNAME(records []store.DNSRecord) *store.DNSRecord {
+	for index := range records {
+		if records[index].Type == "CNAME" {
+			return &records[index]
+		}
+	}
+	return nil
+}
+
+// forwardTarget asks the configured forwarders to resolve a local CNAME's
+// canonical target for qtype, preserving the client's CD flag and EDNS options.
+func (h *dnsHandler) forwardTarget(request *dns.Msg, target string, qtype uint16) (*dns.Msg, error) {
+	query := new(dns.Msg)
+	query.SetQuestion(target, qtype)
+	query.RecursionDesired = true
+	query.CheckingDisabled = request.CheckingDisabled
+	if opt := request.IsEdns0(); opt != nil {
+		query.SetEdns0(opt.UDPSize(), opt.Do())
+	}
+	return h.forwardQuery(query)
+}
+
+// mergeForwardedResponse appends a forwarded target answer, authority records,
+// and non-OPT additional records to response, adopting its non-success rcode.
+func mergeForwardedResponse(response, forwarded *dns.Msg) {
+	response.Answer = append(response.Answer, forwarded.Answer...)
+	response.Ns = append(response.Ns, forwarded.Ns...)
+	for _, rr := range forwarded.Extra {
+		if rr.Header().Rrtype == dns.TypeOPT {
+			continue
+		}
+		response.Extra = append(response.Extra, rr)
+	}
+	if forwarded.Rcode != dns.RcodeSuccess {
+		response.Rcode = forwarded.Rcode
 	}
 }
 
+// forwardQuery sends the request to the configured forwarders in order over UDP
+// with a three-second timeout, retrying over TCP when a reply is truncated. It
+// returns the first usable reply, or the last error when every forwarder fails.
 func (h *dnsHandler) forwardQuery(request *dns.Msg) (*dns.Msg, error) {
 	var lastErr error
 	qname, qtype := "", uint16(0)
@@ -526,6 +718,9 @@ func (h *dnsHandler) forwardQuery(request *dns.Msg) (*dns.Msg, error) {
 	return nil, lastErr
 }
 
+// dnsRecordRR converts a stored record into a DNS resource record using owner as
+// the answer name, canonicalizing it for wildcard hits and falling back to the
+// record's own name when owner is empty. Unknown record types are emitted as TXT.
 func dnsRecordRR(record store.DNSRecord, owner string, wildcard bool) dns.RR {
 	name := owner
 	if wildcard {
@@ -550,6 +745,8 @@ func dnsRecordRR(record store.DNSRecord, owner string, wildcard bool) dns.RR {
 	}
 }
 
+// recordQType maps a stored record type to its DNS query type, defaulting to TXT
+// for unknown types.
 func recordQType(recordType string) uint16 {
 	switch recordType {
 	case "A":
@@ -567,6 +764,8 @@ func recordQType(recordType string) uint16 {
 	}
 }
 
+// dnsTypeName returns the mnemonic for a DNS query type, or "TYPE<n>" when the
+// type is not in the standard table.
 func dnsTypeName(qtype uint16) string {
 	if name, ok := dns.TypeToString[qtype]; ok {
 		return name
@@ -574,6 +773,8 @@ func dnsTypeName(qtype uint16) string {
 	return fmt.Sprintf("TYPE%d", qtype)
 }
 
+// dnsClassName returns the mnemonic for a DNS class, or "CLASS<n>" when the class
+// is not in the standard table.
 func dnsClassName(qclass uint16) string {
 	if name, ok := dns.ClassToString[qclass]; ok {
 		return name
