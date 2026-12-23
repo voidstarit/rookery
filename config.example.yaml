@@ -21,6 +21,10 @@ api:
   dhcp_transport: memif
   vnf_addr: unix:///run/rookery/vnfs.sock
   check_interval: 10s
+  # Autostart starts desired-running VMs and LightVMs in batches: up to this
+  # many workloads, then wait this long before the next batch.
+  autostart_batch_size: 5
+  autostart_batch_delay: 30s
   qemu_bin: qemu-system-x86_64
   run_dir: /run/rookery
   lightvm_dir: /var/lib/rookery/lightvm

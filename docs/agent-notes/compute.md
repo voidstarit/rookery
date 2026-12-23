@@ -12,11 +12,18 @@ Part of the Rookery agent notes; the index and working rules are in
 process) and returns the start error, so callers never see a half-created VM. `vms.desired_state`
 (`0038_vm_desired_state.sql`) records whether the VM should be running: start sets `running`, stop
 sets `stopped`, and creation sets `running` after a successful start. On API startup (and after a
-VPP restart) `internal/api.reconcileInfrastructure` calls `autostartVMs`, which starts every VM
-whose desired state is `running` and whose QEMU process is gone; explicitly stopped VMs stay down.
-Autostart runs after the VPP resources are reconciled so vhost-user sockets exist, holds the shared
-run mutex, and logs (without failing reconciliation) when a VM cannot start. `POST
-/api/vms/{id}/start` and `/stop` drive `internal/qemu`.
+VPP restart), a successful `internal/api.reconcileInfrastructure` pass triggers the asynchronous
+single-flight autostart pass (`autostart.go`). `autostartVMs` starts every VM whose desired state is
+`running` and whose QEMU process is gone; explicitly stopped VMs stay down. Autostart runs after the
+VPP resources are reconciled so vhost-user sockets exist, holds the shared run mutex only per VM
+operation, and logs (without failing reconciliation) when a VM cannot start. VM and LightVM starts
+share one `autostartPacer`: up to `autostart_batch_size` (default 5) desired-running workloads start
+per batch, then it waits `autostart_batch_delay` (default 30s) before the next batch; already-running
+workloads do not consume budget. Configure via `-autostart-batch-size`/`-autostart-batch-delay`,
+`ROOKERY_AUTOSTART_BATCH_SIZE`/`ROOKERY_AUTOSTART_BATCH_DELAY`, or
+`api.autostart_batch_size`/`api.autostart_batch_delay` in YAML. The pass runs on the reconciler's
+long-lived context, not the 2-minute VPP rebuild timeout, so paced batches are not canceled and
+cannot block later VPP reconnects. `POST /api/vms/{id}/start` and `/stop` drive `internal/qemu`.
 
 ## QEMU launch, monitor, and run state
 

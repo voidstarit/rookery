@@ -525,6 +525,15 @@ rebooted come back, while VMs that were stopped explicitly stay down. Startup
 auto-start runs after the VPP bridge domains and vhost-user interfaces are
 restored, and failures are logged without stopping the API.
 
+Autostart (for both VMs and LightVMs, sharing one budget) launches desired-running
+workloads in batches: it starts up to `-autostart-batch-size` workloads
+(default `5`), waits `-autostart-batch-delay` (default `30s`), then starts the
+next batch. Already-running workloads and explicitly stopped ones do not consume
+the budget. This bounds the boot storm after a host reboot; set the delay to `0`
+to remove the pause or increase the batch size to start more workloads per wave.
+The autostart pass runs asynchronously after the VPP rebuild completes, so a
+paced pass does not block later VPP reconciliation.
+
 The **Monitor** action opens a live telemetry dialog that samples the QEMU
 process every two seconds and shows CPU usage, RSS/virtual memory, disk read
 and write rates, per-block-device read/write totals and failed-operation
@@ -629,6 +638,8 @@ and derives CPU cores and I/O rates from consecutive samples.
 | `-log-level`      | `ROOKERY_LOG_LEVEL`  | `info`              | `serve`, `vnfs` | `trace`, `debug`, `info`, `warn`, or `error` |
 | `-log-format`     | `ROOKERY_LOG_FORMAT` | `console`           | `serve`, `vnfs` | `console` or `json` |
 | `-check-interval` | —                      | `10s`               | `serve`         | Readiness recheck interval |
+| `-autostart-batch-size` | `ROOKERY_AUTOSTART_BATCH_SIZE` | `5` | `serve` | Desired-running VMs and LightVMs started per autostart batch |
+| `-autostart-batch-delay` | `ROOKERY_AUTOSTART_BATCH_DELAY` | `30s` | `serve` | Wait between autostart batches; `0` disables the pause |
 | `-dhcp-transport` | `ROOKERY_DHCP_TRANSPORT` | `memif`         | `serve`         | DHCP VNF transport: `memif` or `tap` (DHCPv4 only) |
 | `-gateway-addr`   | `ROOKERY_GATEWAY_ADDR` | —                 | `serve`         | Optional grpc-gateway HTTP listen address |
 | `-mtls-addr`      | `ROOKERY_MTLS_ADDR`    | `:8443`             | `serve`         | Public mTLS API listen address; empty disables |
@@ -682,6 +693,8 @@ api:
   addr: 127.0.0.1:8080
   db: /var/lib/rookery/rookery.db
   check_interval: 10s
+  autostart_batch_size: 5
+  autostart_batch_delay: 30s
   rate_limit: 3
   lightvm_dir: /var/lib/rookery/lightvm
   buildah_bin: buildah
