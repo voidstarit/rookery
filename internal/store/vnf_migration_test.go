@@ -117,8 +117,8 @@ func TestMigration0061MovesTypedVNFs(t *testing.T) {
 	if err := st.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("read schema version: %v", err)
 	}
-	if version != 61 {
-		t.Fatalf("schema version = %d, want 61", version)
+	if version != 62 {
+		t.Fatalf("schema version = %d, want 62", version)
 	}
 	if schemaTableHasColumn(ctx, st.db, "vnfs", "config") {
 		t.Fatal("vnfs.config still exists after migration")

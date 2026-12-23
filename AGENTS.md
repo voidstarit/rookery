@@ -209,7 +209,7 @@ events and lease log levels, are in [`docs/agent-notes/logging.md`](docs/agent-n
 ### Database
 
 - SQLite uses pure-Go `modernc.org/sqlite`; migrations are embedded and numbered sequentially
-  (latest is `0061_per_type_vnfs.sql`). Foreign-key cascades and restriction are used
+  (latest is `0062_lightvm_templates_and_groups.sql`). Foreign-key cascades and restriction are used
   deliberately; preserve them when adding tables.
 - Store methods return typed/sentinel errors for cases the API maps to HTTP status codes; use
   transactions for multi-row invariants.

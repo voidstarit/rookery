@@ -39,7 +39,7 @@ builds the UI first and sets the provider version from `VERSION`.
 
 SQLite uses the pure-Go `modernc.org/sqlite` driver, so builds need no CGO. The module targets Go
 1.26 and pins `modernc.org/sqlite` v1.60.1. Migrations are embedded from
-`internal/store/migrations`; the latest is `0061_per_type_vnfs.sql`. Key tables:
+`internal/store/migrations`; the latest is `0062_lightvm_templates_and_groups.sql`. Key tables:
 
 | Area | Tables |
 | --- | --- |

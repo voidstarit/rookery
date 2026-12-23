@@ -76,6 +76,7 @@ func TestProviderResourceAndDataSourceSets(t *testing.T) {
 		"rookery_bgp_vnf": true, "rookery_bgp_advertised_prefix": true, "rookery_vm": true,
 		"rookery_host_interface": true, "rookery_startup_script": true, "rookery_cgroup_settings": true,
 		"rookery_lightvm_kernel": true, "rookery_lightvm_initramfs": true, "rookery_lightvm": true,
+		"rookery_lightvm_template": true, "rookery_lightvm_group": true,
 	}
 	wantDataSources := map[string]bool{
 		"rookery_status": true, "rookery_storage_backend": true, "rookery_disk": true,
