@@ -545,20 +545,31 @@ func (s *Store) ListDisksByGroupMemberID(ctx context.Context, memberID int64) ([
 	if err != nil {
 		return nil, fmt.Errorf("query member disks: %w", err)
 	}
-	defer rows.Close()
-	disks := make([]Disk, 0)
+	var ids []int64
 	for rows.Next() {
 		var id int64
 		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	disks := make([]Disk, 0, len(ids))
+	for _, id := range ids {
 		disk, err := s.GetDisk(ctx, id)
 		if err != nil {
 			return nil, err
 		}
 		disks = append(disks, disk)
 	}
-	return disks, rows.Err()
+	return disks, nil
 }
 
 // ListInterfacesByGroupMemberID returns owned interfaces.
@@ -567,20 +578,31 @@ func (s *Store) ListInterfacesByGroupMemberID(ctx context.Context, memberID int6
 	if err != nil {
 		return nil, fmt.Errorf("query member interfaces: %w", err)
 	}
-	defer rows.Close()
-	interfaces := make([]VirtualInterface, 0)
+	var ids []int64
 	for rows.Next() {
 		var id int64
 		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	interfaces := make([]VirtualInterface, 0, len(ids))
+	for _, id := range ids {
 		iface, err := s.GetInterface(ctx, id)
 		if err != nil {
 			return nil, err
 		}
 		interfaces = append(interfaces, iface)
 	}
-	return interfaces, rows.Err()
+	return interfaces, nil
 }
 
 // SetDiskGroupMember assigns or clears a disk's owning group member.
