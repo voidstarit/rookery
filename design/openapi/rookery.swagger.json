@@ -7437,15 +7437,6 @@
       },
       "description": "BGPPrefix is one prefix advertised by the VNF."
     },
-    "v1BGPPrefixSpec": {
-      "type": "object",
-      "properties": {
-        "prefix": {
-          "type": "string"
-        }
-      },
-      "description": "BGPPrefixSpec is one advertised prefix in a runtime config; it has no row\nidentity."
-    },
     "v1BGPReceivedPrefix": {
       "type": "object",
       "properties": {
@@ -7464,68 +7455,6 @@
         }
       },
       "description": "BGPReceivedPrefix is one prefix learned from the peer."
-    },
-    "v1BGPRuntimeConfig": {
-      "type": "object",
-      "properties": {
-        "local_as": {
-          "type": "integer",
-          "format": "int64"
-        },
-        "router_id": {
-          "type": "string"
-        },
-        "peer_as": {
-          "type": "integer",
-          "format": "int64"
-        },
-        "peer_ip": {
-          "type": "string"
-        },
-        "local_ip": {
-          "type": "string"
-        },
-        "peer_gateway": {
-          "type": "string"
-        },
-        "multihop_ttl": {
-          "type": "integer",
-          "format": "int64"
-        },
-        "password": {
-          "type": "string"
-        },
-        "passive": {
-          "type": "boolean"
-        },
-        "target_table_id": {
-          "type": "integer",
-          "format": "int64"
-        },
-        "next_hop": {
-          "type": "string"
-        },
-        "advertised_prefixes": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "$ref": "#/definitions/v1BGPPrefixSpec"
-          }
-        }
-      },
-      "description": "BGPRuntimeConfig is the full BGP configuration sent to the daemon."
-    },
-    "v1BGPRuntimeSpec": {
-      "type": "object",
-      "properties": {
-        "runtime": {
-          "$ref": "#/definitions/v1RuntimeSpec"
-        },
-        "config": {
-          "$ref": "#/definitions/v1BGPRuntimeConfig"
-        }
-      },
-      "description": "BGPRuntimeSpec is the full desired spec of one BGP runtime."
     },
     "v1BGPStatus": {
       "type": "object",
@@ -8515,40 +8444,6 @@
       },
       "description": "DHCPOption is an extra DHCPv4/DHCPv6 option advertised by a DHCP VNF.\nFormat selects how Value is encoded: string, ipv4, ipv6, hex, uint8, uint16,\nuint32, or domain-list. Server-managed option codes are rejected."
     },
-    "v1DHCPOptionSpec": {
-      "type": "object",
-      "properties": {
-        "code": {
-          "type": "integer",
-          "format": "int64"
-        },
-        "format": {
-          "type": "string"
-        },
-        "value": {
-          "type": "string"
-        }
-      },
-      "description": "DHCPOptionSpec is one DHCP option in a runtime config."
-    },
-    "v1DHCPRuntimeSpec": {
-      "type": "object",
-      "properties": {
-        "runtime": {
-          "$ref": "#/definitions/v1RuntimeSpec"
-        },
-        "family": {
-          "type": "string"
-        },
-        "dhcpv4": {
-          "$ref": "#/definitions/v1DHCPV4RuntimeConfig"
-        },
-        "dhcpv6": {
-          "$ref": "#/definitions/v1DHCPV6RuntimeConfig"
-        }
-      },
-      "description": "DHCPRuntimeSpec is the full desired spec of one DHCP runtime."
-    },
     "v1DHCPStaticAssignment": {
       "type": "object",
       "properties": {
@@ -8568,109 +8463,6 @@
         }
       },
       "description": "DHCPStaticAssignment reserves one IPv4 address for one MAC address."
-    },
-    "v1DHCPStaticAssignmentSpec": {
-      "type": "object",
-      "properties": {
-        "mac": {
-          "type": "string"
-        },
-        "ip": {
-          "type": "string"
-        }
-      },
-      "description": "DHCPStaticAssignmentSpec is one static assignment in a runtime config. It has\nno row identity; the daemon receives the full hydrated set."
-    },
-    "v1DHCPV4RuntimeConfig": {
-      "type": "object",
-      "properties": {
-        "gateway": {
-          "type": "string"
-        },
-        "range_start": {
-          "type": "string"
-        },
-        "range_end": {
-          "type": "string"
-        },
-        "lease_time": {
-          "type": "string"
-        },
-        "dns": {
-          "type": "string"
-        },
-        "bind_ip": {
-          "type": "string"
-        },
-        "dns_vnf_id": {
-          "type": "string",
-          "format": "int64"
-        },
-        "dns_domain": {
-          "type": "string"
-        },
-        "dns_ttl": {
-          "type": "integer",
-          "format": "int64"
-        },
-        "static_assignments": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "$ref": "#/definitions/v1DHCPStaticAssignmentSpec"
-          }
-        },
-        "options": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "$ref": "#/definitions/v1DHCPOptionSpec"
-          }
-        }
-      },
-      "description": "DHCPV4RuntimeConfig is the full DHCPv4 configuration sent to the daemon."
-    },
-    "v1DHCPV6RuntimeConfig": {
-      "type": "object",
-      "properties": {
-        "gateway": {
-          "type": "string"
-        },
-        "range_start": {
-          "type": "string"
-        },
-        "range_end": {
-          "type": "string"
-        },
-        "lease_time": {
-          "type": "string"
-        },
-        "dns": {
-          "type": "string"
-        },
-        "bind_ip": {
-          "type": "string"
-        },
-        "dns_vnf_id": {
-          "type": "string",
-          "format": "int64"
-        },
-        "dns_domain": {
-          "type": "string"
-        },
-        "dns_ttl": {
-          "type": "integer",
-          "format": "int64"
-        },
-        "options": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "$ref": "#/definitions/v1DHCPOptionSpec"
-          }
-        }
-      },
-      "description": "DHCPV6RuntimeConfig is the full DHCPv6 configuration sent to the daemon.\nStatic assignments are DHCPv4-only."
     },
     "v1DHCPVNF": {
       "type": "object",
@@ -8813,19 +8605,6 @@
       },
       "description": "DNSForwarder is one upstream resolver. Position orders the forwarders."
     },
-    "v1DNSForwarderSpec": {
-      "type": "object",
-      "properties": {
-        "address": {
-          "type": "string"
-        },
-        "position": {
-          "type": "integer",
-          "format": "int32"
-        }
-      },
-      "description": "DNSForwarderSpec is one forwarder in a runtime config."
-    },
     "v1DNSRecord": {
       "type": "object",
       "properties": {
@@ -8853,25 +8632,6 @@
       },
       "description": "DNSRecord is one local record served by a DNS VNF. Name is a fully qualified\ndomain name; wildcard names such as *.lab1.test are supported. Type is A,\nAAAA, CNAME, TXT, or PTR."
     },
-    "v1DNSRecordSpec": {
-      "type": "object",
-      "properties": {
-        "name": {
-          "type": "string"
-        },
-        "type": {
-          "type": "string"
-        },
-        "value": {
-          "type": "string"
-        },
-        "ttl": {
-          "type": "integer",
-          "format": "int64"
-        }
-      },
-      "description": "DNSRecordSpec is one record in a runtime config; it has no row identity."
-    },
     "v1DNSRecordView": {
       "type": "object",
       "properties": {
@@ -8897,41 +8657,6 @@
         }
       },
       "description": "DNSRecordView is a record shown in the merged record view. Source is\n\"static\" for configured records or \"dhcp\" for lease-derived records."
-    },
-    "v1DNSRuntimeConfig": {
-      "type": "object",
-      "properties": {
-        "forward": {
-          "type": "boolean"
-        },
-        "records": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "$ref": "#/definitions/v1DNSRecordSpec"
-          }
-        },
-        "forwarders": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "$ref": "#/definitions/v1DNSForwarderSpec"
-          }
-        }
-      },
-      "description": "DNSRuntimeConfig is the full DNS configuration sent to the daemon."
-    },
-    "v1DNSRuntimeSpec": {
-      "type": "object",
-      "properties": {
-        "runtime": {
-          "$ref": "#/definitions/v1RuntimeSpec"
-        },
-        "config": {
-          "$ref": "#/definitions/v1DNSRuntimeConfig"
-        }
-      },
-      "description": "DNSRuntimeSpec is the full desired spec of one DNS runtime."
     },
     "v1DNSVNF": {
       "type": "object",
@@ -10454,22 +10179,6 @@
         }
       }
     },
-    "v1ListDHCPLeasesResponse": {
-      "type": "object",
-      "properties": {
-        "vnf_id": {
-          "type": "string",
-          "format": "int64"
-        },
-        "leases": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "$ref": "#/definitions/v1VNFLease"
-          }
-        }
-      }
-    },
     "v1ListDHCPOptionsResponse": {
       "type": "object",
       "properties": {
@@ -10518,22 +10227,6 @@
           "items": {
             "type": "object",
             "$ref": "#/definitions/v1DHCPVNF"
-          }
-        }
-      }
-    },
-    "v1ListDNSRecordsResponse": {
-      "type": "object",
-      "properties": {
-        "vnf_id": {
-          "type": "string",
-          "format": "int64"
-        },
-        "records": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "$ref": "#/definitions/v1DNSRecordView"
           }
         }
       }
@@ -11224,15 +10917,6 @@
         }
       }
     },
-    "v1RemoveDHCPLeasesResponse": {
-      "type": "object",
-      "properties": {
-        "removed": {
-          "type": "string",
-          "format": "int64"
-        }
-      }
-    },
     "v1Route": {
       "type": "object",
       "properties": {
@@ -11375,45 +11059,6 @@
           "type": "boolean"
         }
       }
-    },
-    "v1RuntimeSpec": {
-      "type": "object",
-      "properties": {
-        "id": {
-          "type": "string",
-          "format": "int64"
-        },
-        "name": {
-          "type": "string"
-        },
-        "network_id": {
-          "type": "string",
-          "format": "int64"
-        },
-        "transport": {
-          "type": "string",
-          "description": "transport tells the daemon how the VNF reaches VPP: \"memif\"/\"dedicated\"\nuses the memif socket created by the API, \"shared\" uses the network's\nshared stack, anything else uses tap_host_name."
-        },
-        "tap_host_name": {
-          "type": "string"
-        },
-        "memif_socket": {
-          "type": "string"
-        },
-        "memif_sw_if_index": {
-          "type": "integer",
-          "format": "int64"
-        },
-        "shared_address": {
-          "type": "string",
-          "description": "shared_address is the IPv4 CIDR assigned to the network's shared VNF\nmemif stack (normally .2/prefix). It is required for transport \"shared\"."
-        },
-        "shared_ipv6_address": {
-          "type": "string",
-          "description": "shared_ipv6_address is the IPv6 CIDR assigned to the network's shared VNF\nmemif stack (normally prefix + 2)."
-        }
-      },
-      "description": "RuntimeSpec is the transport and identity part shared by every runtime spec."
     },
     "v1StartCaptureRequest": {
       "type": "object",
@@ -11834,21 +11479,6 @@
         }
       }
     },
-    "v1UploadArtifactResponse": {
-      "type": "object",
-      "properties": {
-        "path": {
-          "type": "string"
-        },
-        "file_name": {
-          "type": "string"
-        },
-        "size_bytes": {
-          "type": "string",
-          "format": "int64"
-        }
-      }
-    },
     "v1VM": {
       "type": "object",
       "properties": {
@@ -12143,22 +11773,6 @@
         }
       },
       "description": "VNFLease is one DHCP lease reported by a running DHCP VNF. It is shared by\nthe public DHCP VNF service and the internal DHCP daemon service."
-    },
-    "v1VNFState": {
-      "type": "object",
-      "properties": {
-        "id": {
-          "type": "string",
-          "format": "int64"
-        },
-        "running": {
-          "type": "boolean"
-        },
-        "detail": {
-          "type": "string"
-        }
-      },
-      "description": "VNFState is the running state of one runtime."
     },
     "v1VPPGraph": {
       "type": "object",
