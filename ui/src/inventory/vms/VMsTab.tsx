@@ -2,6 +2,7 @@ import { useEffect, useState } from "preact/hooks";
 import { api } from "../../shared/api";
 import { showToast } from "../../shared/toast";
 import { EntityLabels, useEntityLabels } from "../../shared/labels";
+import { matchesWorkloadQuery } from "../../shared/filter";
 import type {
   Disk,
   Media,
@@ -59,6 +60,7 @@ export function VMsTab() {
   const [vppReady, setVppReady] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [filter, setFilter] = useState("");
   const [dialog, setDialog] = useState<{ vm: VM | null } | null>(null);
   const [monitorVM, setMonitorVM] = useState<VM | null>(null);
   const entityLabels = useEntityLabels("vm");
@@ -352,13 +354,25 @@ export function VMsTab() {
     window.open(`/console.html?vm=${encodeURIComponent(vm.id)}`, "_blank", "noopener");
   };
 
-  const running = vms.filter((vm) => vm.status === "running").length;
+  const filtering = filter.trim() !== "";
+  const filteredVMs = vms.filter((vm) =>
+    matchesWorkloadQuery(filter, {
+      name: vm.name,
+      description: vm.description,
+      labels: entityLabels.labels[vm.id],
+    })
+  );
+  const running = filteredVMs.filter((vm) => vm.status === "running").length;
   const summary =
     vms.length === 0
       ? loading
         ? "Loading instances…"
         : "No instances registered"
-      : `${vms.length} instance${vms.length === 1 ? "" : "s"} · ${running} running`;
+      : filtering
+        ? `Showing ${filteredVMs.length} of ${vms.length} instance${
+            vms.length === 1 ? "" : "s"
+          } · ${running} running`
+        : `${vms.length} instance${vms.length === 1 ? "" : "s"} · ${running} running`;
 
   return (
     <>
@@ -368,9 +382,20 @@ export function VMsTab() {
             <h2 id="inventory-heading">Inventory</h2>
             <p class="panel-subtitle">{summary}</p>
           </div>
-          <button class="button ghost" type="button" disabled={loading} onClick={() => void refreshAll()}>
-            {loading ? "Refreshing…" : "Refresh"}
-          </button>
+          <div class="list-controls">
+            <input
+              class="filter-input"
+              type="search"
+              aria-label="Filter VMs by name or label"
+              placeholder="Filter by name or label…"
+              value={filter}
+              disabled={vms.length === 0}
+              onInput={(event) => setFilter(event.currentTarget.value)}
+            />
+            <button class="button ghost" type="button" disabled={loading} onClick={() => void refreshAll()}>
+              {loading ? "Refreshing…" : "Refresh"}
+            </button>
+          </div>
         </div>
 
         {error ? (
@@ -380,7 +405,18 @@ export function VMsTab() {
         ) : null}
 
         <div class="table-wrap">
-          {vms.length > 0 ? (
+          {vms.length > 0 && filteredVMs.length === 0 ? (
+            <div class="empty">
+              <div class="empty-mark" aria-hidden="true">
+                ⌕
+              </div>
+              <h3>No matching VMs</h3>
+              <p>No VM names, descriptions, or labels match “{filter.trim()}”.</p>
+              <button class="button ghost" type="button" onClick={() => setFilter("")}>
+                Clear filter
+              </button>
+            </div>
+          ) : vms.length > 0 ? (
             <table>
               <thead>
                 <tr>
@@ -402,7 +438,7 @@ export function VMsTab() {
                 </tr>
               </thead>
               <tbody>
-                {vms.map((vm) => {
+                {filteredVMs.map((vm) => {
                   const disksForVM = vmDisks(vm);
                   const bootMedia = media.find((item) => item.id === vm.boot_media_id) || vm.boot_media;
                   const vmInterfaces = Array.isArray(vm.interfaces) ? vm.interfaces : [];

@@ -821,6 +821,7 @@ h1 {
 
 .panel-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 1rem;
@@ -994,6 +995,25 @@ tbody tr:hover {
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 0.35rem;
+}
+
+.list-controls {
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.filter-input {
+  width: clamp(10rem, 22vw, 17rem);
+  padding: 0.42rem 0.65rem;
+  font-size: 0.78rem;
+}
+
+@media (max-width: 720px) {
+  .list-controls .filter-input {
+    flex: 1 1 10rem;
+    width: auto;
+    min-width: 0;
+  }
 }
 
 /* The VNF tab exposes one Add button per type to avoid a shared type selector. */

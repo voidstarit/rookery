@@ -420,10 +420,14 @@ type waitLightVMServiceClient struct {
 	deletedAfter int
 	deleted      bool
 	calls        int
+	onPoll       func()
 }
 
 func (c *waitLightVMServiceClient) GetLightVMMetrics(_ context.Context, request *rookeryv1.GetLightVMMetricsRequest, _ ...grpc.CallOption) (*rookeryv1.LightVMMetrics, error) {
 	c.calls++
+	if c.onPoll != nil {
+		c.onPoll()
+	}
 	if c.deleted || (c.deletedAfter > 0 && c.calls > c.deletedAfter) {
 		return nil, status.Error(codes.NotFound, "lightvm not found")
 	}
@@ -534,23 +538,27 @@ func TestLightVMResourceWaitForExitCanceled(t *testing.T) {
 	lightVMExitPollInterval = 5 * time.Millisecond
 	t.Cleanup(func() { lightVMExitPollInterval = previous })
 
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
+	setupCtx := context.Background()
 	api := newProviderTestAPI(t)
-	kernel, err := api.store.CreateLightVMKernel(ctx, store.LightVMKernel{
+	kernel, err := api.store.CreateLightVMKernel(setupCtx, store.LightVMKernel{
 		Name: "cancel-kernel", Path: "/tmp/vmlinuz", FileName: "vmlinuz", SizeBytes: 1,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	initramfs, err := api.store.CreateLightVMInitramfs(ctx, store.LightVMInitramfs{
+	initramfs, err := api.store.CreateLightVMInitramfs(setupCtx, store.LightVMInitramfs{
 		Name: "cancel-initramfs", Path: "/tmp/initramfs", FileName: "initramfs", SizeBytes: 1,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	stub := &waitLightVMServiceClient{runningPolls: 1 << 20}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stub := &waitLightVMServiceClient{
+		runningPolls: 1 << 20,
+		onPoll:       cancel,
+	}
 	stub.LightVMServiceClient = api.client.LightVMs
 	client := *api.client
 	client.LightVMs = stub

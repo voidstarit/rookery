@@ -1,6 +1,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { api } from "../../shared/api";
 import { EntityLabels, useEntityLabels } from "../../shared/labels";
+import { matchesWorkloadQuery } from "../../shared/filter";
 import { showToast } from "../../shared/toast";
 import type {
   Disk,
@@ -100,6 +101,7 @@ export function LightVMTab() {
   const [initramfsError, setInitramfsError] = useState("");
   const [lightVMError, setLightVMError] = useState("");
   const [lightVMAction, setLightVMAction] = useState("");
+  const [lightVMFilter, setLightVMFilter] = useState("");
   const [runtimeStatus, setRuntimeStatus] = useState<StatusResponse["lightvm"] | null>(null);
   const [dialog, setDialog] = useState<{
     kind: LightVMArtifactKind;
@@ -444,14 +446,26 @@ export function LightVMTab() {
         : "No LightVM initramfs uploaded"
       : `${initramfs.length} initramfs image${initramfs.length === 1 ? "" : "s"}`;
 
+  const filteringLightVMs = lightVMFilter.trim() !== "";
+  const filteredLightVMs = lightvms.filter((vm) =>
+    matchesWorkloadQuery(lightVMFilter, {
+      name: vm.name,
+      description: vm.description,
+      labels: lightVMLabels.labels[vm.id],
+    })
+  );
   const lightVMSummary =
     lightvms.length === 0
       ? loading
         ? "Loading LightVMs…"
         : "No LightVMs defined"
-      : `${lightvms.length} LightVM${lightvms.length === 1 ? "" : "s"} · ${
-          lightvms.filter((vm) => vm.status === "running").length
-        } running`;
+      : filteringLightVMs
+        ? `Showing ${filteredLightVMs.length} of ${lightvms.length} LightVM${
+            lightvms.length === 1 ? "" : "s"
+          } · ${filteredLightVMs.filter((vm) => vm.status === "running").length} running`
+        : `${lightvms.length} LightVM${lightvms.length === 1 ? "" : "s"} · ${
+            lightvms.filter((vm) => vm.status === "running").length
+          } running`;
   const runtimeReady = runtimeStatus?.ready !== false;
 
   return (
@@ -720,7 +734,16 @@ export function LightVMTab() {
             <h2 id="lightvms-heading">LightVMs</h2>
             <p class="panel-subtitle">{lightVMSummary}</p>
           </div>
-          <div class="actions">
+          <div class="actions list-controls">
+            <input
+              class="filter-input"
+              type="search"
+              aria-label="Filter LightVMs by name or label"
+              placeholder="Filter by name or label…"
+              value={lightVMFilter}
+              disabled={lightvms.length === 0}
+              onInput={(event) => setLightVMFilter(event.currentTarget.value)}
+            />
             <button class="button ghost" type="button" disabled={loading} onClick={() => void refresh()}>
               {loading ? "Refreshing…" : "Refresh"}
             </button>
@@ -762,7 +785,18 @@ export function LightVMTab() {
         ) : null}
 
         <div class="table-wrap">
-          {lightvms.length > 0 ? (
+          {lightvms.length > 0 && filteredLightVMs.length === 0 ? (
+            <div class="empty">
+              <div class="empty-mark" aria-hidden="true">
+                ⌕
+              </div>
+              <h3>No matching LightVMs</h3>
+              <p>No LightVM names, descriptions, or labels match “{lightVMFilter.trim()}”.</p>
+              <button class="button ghost" type="button" onClick={() => setLightVMFilter("")}>
+                Clear filter
+              </button>
+            </div>
+          ) : lightvms.length > 0 ? (
             <table>
               <thead>
                 <tr>
@@ -780,7 +814,7 @@ export function LightVMTab() {
                 </tr>
               </thead>
               <tbody>
-                {lightvms.map((vm) => {
+                {filteredLightVMs.map((vm) => {
                   const args = Array.isArray(vm.executable_args) ? vm.executable_args : [];
                   const env = Array.isArray(vm.env) ? vm.env : [];
                   const configFiles = Array.isArray(vm.config_files) ? vm.config_files : [];
