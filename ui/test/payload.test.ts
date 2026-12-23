@@ -1,8 +1,9 @@
-/** Unit tests for the VNF create/update payload builders and their form defaults. */
+/** Unit tests for the VNF create/update payload builders, form defaults, and workload filtering. */
 import assert from "node:assert/strict";
 import test from "node:test";
 
 import type { DHCPVNF, VNF } from "../src/inventory/types";
+import { matchesWorkloadQuery } from "../src/shared/filter.ts";
 import { defaultDHCPVNFForm } from "../src/inventory/vnfs/DHCPVNFForm.tsx";
 import {
   createPayload,
@@ -151,4 +152,19 @@ test("editing a DHCP VNF with an omitted dns scalar keeps it empty", () => {
   assert.equal(form.dns, "");
   const payload = updatePayload({ ...baseForm(), name: stored.name, dhcp: { ...baseForm().dhcp, dns: form.dns } }, stored);
   assert.equal(payload.dns, undefined);
+});
+
+test("workload filter matches names, descriptions, and labels case-insensitively", () => {
+  const workload = {
+    name: "Web-01",
+    description: "Production frontend",
+    labels: ["edge", "eu-west"],
+  };
+  assert.equal(matchesWorkloadQuery("", workload), true);
+  assert.equal(matchesWorkloadQuery("  WEB  ", workload), true);
+  assert.equal(matchesWorkloadQuery("frontend", workload), true);
+  assert.equal(matchesWorkloadQuery("EU-WEST", workload), true);
+  assert.equal(matchesWorkloadQuery("web edge", workload), true);
+  assert.equal(matchesWorkloadQuery("web database", workload), false);
+  assert.equal(matchesWorkloadQuery("edge", { name: "disk-1" }), false);
 });

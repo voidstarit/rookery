@@ -59,7 +59,17 @@ keeps the new parent and switches to edit mode so the user can finish it instead
 unreachable orphan.
 
 `make ui-test` bundles `ui/test/payload.test.ts` with esbuild and runs the create/update payload
-tests (DNS integration on/off, canonical parent diff, clearing integration, and BGP defaults).
+tests (DNS integration on/off, canonical parent diff, clearing integration, and BGP defaults) plus
+the workload filter helper tests.
+
+## VM and LightVM filtering
+
+The VMs tab and the LightVM instances sub-tab each render a client-side search input that filters
+their table by name, description, and labels (tags), case-insensitively. Whitespace-separated terms
+must all match, possibly across different fields. Filtering runs over the full loaded list, keeps
+the sidebar/tab counts at the total, shows a "Showing X of Y" panel subtitle while active, and
+shows a clearable no-match empty state instead of the first-run empty state. The shared matcher
+lives in `ui/src/shared/filter.ts`; it does not add server-side query parameters.
 
 ## HTTP client
 
