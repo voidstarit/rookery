@@ -84,6 +84,11 @@ narrower than 1500px, placing all metadata and per-row actions in a single verti
 horizontal scrolling is needed on small screens. Inventory panels otherwise fill the available main
 area on wide screens instead of being capped to a narrow centered column.
 
+Each VM grid also has a **Columns** dropdown (`ui/src/shared/columns.tsx`) that toggles optional
+fields for both the table and card layouts. Selection, Name, and Actions stay fixed; visibility is
+persisted per grid in localStorage (`rookery:ui:columns:vms` and `rookery:ui:columns:lightvm`) and
+the **Show all** control restores every column.
+
 ## HTTP client
 
 Inventory UI HTTP calls go through `ui/src/shared/api.ts`. It shares in-flight GETs, retries

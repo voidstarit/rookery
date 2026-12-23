@@ -2,6 +2,7 @@ import { useEffect, useState } from "preact/hooks";
 import { api } from "../../shared/api";
 import { EntityLabels, useEntityLabels } from "../../shared/labels";
 import { matchesWorkloadQuery } from "../../shared/filter";
+import { ColumnPicker, useVisibleColumns } from "../../shared/columns";
 import { BulkActionBar, SelectAllCheckbox } from "../../shared/selection";
 import { showToast } from "../../shared/toast";
 import type {
@@ -28,6 +29,16 @@ const SECTIONS = [
 ] as const;
 
 type Section = (typeof SECTIONS)[number]["id"];
+
+const LIGHTVM_COLUMNS = [
+  { id: "status", label: "Status" },
+  { id: "resources", label: "Resources" },
+  { id: "boot", label: "Boot images" },
+  { id: "image", label: "Container image" },
+  { id: "workload", label: "Workload" },
+  { id: "interfaces", label: "Interfaces" },
+  { id: "updated", label: "Updated" },
+] as const;
 
 /**
  * formatBytes renders a byte count in B, KB, MB, or GB, dropping the decimal for exact multiples.
@@ -122,6 +133,11 @@ export function LightVMTab() {
   const [lightVMFilter, setLightVMFilter] = useState("");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [bulkBusy, setBulkBusy] = useState(false);
+  const {
+    visible: visibleColumns,
+    toggleColumn,
+    resetColumns,
+  } = useVisibleColumns("rookery:ui:columns:lightvm", LIGHTVM_COLUMNS);
   const [runtimeStatus, setRuntimeStatus] = useState<StatusResponse["lightvm"] | null>(null);
   const [dialog, setDialog] = useState<{
     kind: LightVMArtifactKind;
@@ -971,6 +987,12 @@ export function LightVMTab() {
               disabled={lightvms.length === 0}
               onInput={(event) => setLightVMFilter(event.currentTarget.value)}
             />
+            <ColumnPicker
+              options={LIGHTVM_COLUMNS}
+              visible={visibleColumns}
+              onToggle={toggleColumn}
+              onReset={resetColumns}
+            />
             <button class="button ghost" type="button" disabled={loading} onClick={() => void refresh()}>
               {loading ? "Refreshing…" : "Refresh"}
             </button>
@@ -1104,13 +1126,15 @@ export function LightVMTab() {
                     />
                   </th>
                   <th scope="col">Name</th>
-                  <th scope="col">Status</th>
-                  <th scope="col">Resources</th>
-                  <th scope="col">Boot images</th>
-                  <th scope="col">Container image</th>
-                  <th scope="col">Workload</th>
-                  <th scope="col">Interfaces</th>
-                  <th scope="col" class="hide-sm">Updated</th>
+                  {visibleColumns.has("status") ? <th scope="col">Status</th> : null}
+                  {visibleColumns.has("resources") ? <th scope="col">Resources</th> : null}
+                  {visibleColumns.has("boot") ? <th scope="col">Boot images</th> : null}
+                  {visibleColumns.has("image") ? <th scope="col">Container image</th> : null}
+                  {visibleColumns.has("workload") ? <th scope="col">Workload</th> : null}
+                  {visibleColumns.has("interfaces") ? <th scope="col">Interfaces</th> : null}
+                  {visibleColumns.has("updated") ? (
+                    <th scope="col" class="hide-sm">Updated</th>
+                  ) : null}
                   <th scope="col" class="row-actions-col">
                     <span class="sr-only">Actions</span>
                   </th>
@@ -1165,68 +1189,82 @@ export function LightVMTab() {
                           onSaved={(labels) => lightVMLabels.setEntityLabels(vm.id, labels)}
                         />
                       </td>
-                      <td class="cell-status">
-                        <span class="status-badge" data-status={paused ? "paused" : vm.status}>
-                          {paused ? vm.run_state : vm.status || "unknown"}
-                        </span>
-                        {vm.console_socket ? (
-                          <span class="vm-description mono" title={vm.console_socket}>
-                            {vm.console_socket}
+                      {visibleColumns.has("status") ? (
+                        <td class="cell-status">
+                          <span class="status-badge" data-status={paused ? "paused" : vm.status}>
+                            {paused ? vm.run_state : vm.status || "unknown"}
                           </span>
-                        ) : null}
-                      </td>
-                      <td class="mono" data-label="Resources">
-                        <span>{vm.vcpus} vCPU · {vm.memory_mb} MB</span>
-                        {vm.console_enabled ? <span class="vm-description">console enabled</span> : null}
-                        <span class="vm-description">
-                          {consoles.length} console{consoles.length === 1 ? "" : "s"}
-                        </span>
-                        {vm.cgroup_class ? (
-                          <span class="vm-description">cgroup {vm.cgroup_class}</span>
-                        ) : null}
-                      </td>
-                      <td data-label="Boot images">
-                        <span class="vm-name">{vm.kernel_name || "—"}</span>
-                        <span class="vm-description">{vm.initramfs_name || "—"}</span>
-                        <span class="vm-description mono" title={vm.append}>
-                          {vm.append ? `append: ${vm.append}` : "append: none"}
-                        </span>
-                      </td>
-                      <td class="mono" data-label="Container image">{vm.image || "disk boot"}</td>
-                      <td data-label="Workload">
-                        <span
-                          class="vm-name mono"
-                          title={vm.executable_script || vm.executable_path || ""}
+                          {vm.console_socket ? (
+                            <span class="vm-description mono" title={vm.console_socket}>
+                              {vm.console_socket}
+                            </span>
+                          ) : null}
+                        </td>
+                      ) : null}
+                      {visibleColumns.has("resources") ? (
+                        <td class="mono" data-label="Resources">
+                          <span>{vm.vcpus} vCPU · {vm.memory_mb} MB</span>
+                          {vm.console_enabled ? <span class="vm-description">console enabled</span> : null}
+                          <span class="vm-description">
+                            {consoles.length} console{consoles.length === 1 ? "" : "s"}
+                          </span>
+                          {vm.cgroup_class ? (
+                            <span class="vm-description">cgroup {vm.cgroup_class}</span>
+                          ) : null}
+                        </td>
+                      ) : null}
+                      {visibleColumns.has("boot") ? (
+                        <td data-label="Boot images">
+                          <span class="vm-name">{vm.kernel_name || "—"}</span>
+                          <span class="vm-description">{vm.initramfs_name || "—"}</span>
+                          <span class="vm-description mono" title={vm.append}>
+                            {vm.append ? `append: ${vm.append}` : "append: none"}
+                          </span>
+                        </td>
+                      ) : null}
+                      {visibleColumns.has("image") ? (
+                        <td class="mono" data-label="Container image">{vm.image || "disk boot"}</td>
+                      ) : null}
+                      {visibleColumns.has("workload") ? (
+                        <td data-label="Workload">
+                          <span
+                            class="vm-name mono"
+                            title={vm.executable_script || vm.executable_path || ""}
+                          >
+                            {vm.executable_script ? "inline script" : vm.executable_path || "—"}
+                          </span>
+                          <span class="vm-description mono" title={args.join(" ")}>
+                            {vm.executable_script
+                              ? vm.image
+                                ? "contents written to /.entrypoint"
+                                : "startup-cmd in rookery-config"
+                              : args.length
+                                ? args.join(" ")
+                                : "no arguments"}
+                          </span>
+                          <span class="vm-description">
+                            {env.length} env var{env.length === 1 ? "" : "s"}
+                            {configFiles.length > 0
+                              ? ` · ${configFiles.length} config file${configFiles.length === 1 ? "" : "s"}`
+                              : ""}
+                            {!vm.image && (env.length > 0 || configFiles.length > 0 || vm.executable_path || vm.executable_script)
+                              ? " · rookery-config"
+                              : ""}
+                          </span>
+                        </td>
+                      ) : null}
+                      {visibleColumns.has("interfaces") ? (
+                        <td
+                          class={attached.length ? "mono" : "mono muted"}
+                          data-label="Interfaces"
+                          title={attached.map((item) => item.name).join(", ")}
                         >
-                          {vm.executable_script ? "inline script" : vm.executable_path || "—"}
-                        </span>
-                        <span class="vm-description mono" title={args.join(" ")}>
-                          {vm.executable_script
-                            ? vm.image
-                              ? "contents written to /.entrypoint"
-                              : "startup-cmd in rookery-config"
-                            : args.length
-                              ? args.join(" ")
-                              : "no arguments"}
-                        </span>
-                        <span class="vm-description">
-                          {env.length} env var{env.length === 1 ? "" : "s"}
-                          {configFiles.length > 0
-                            ? ` · ${configFiles.length} config file${configFiles.length === 1 ? "" : "s"}`
-                            : ""}
-                          {!vm.image && (env.length > 0 || configFiles.length > 0 || vm.executable_path || vm.executable_script)
-                            ? " · rookery-config"
-                            : ""}
-                        </span>
-                      </td>
-                      <td
-                        class={attached.length ? "mono" : "mono muted"}
-                        data-label="Interfaces"
-                        title={attached.map((item) => item.name).join(", ")}
-                      >
-                        {attached.length ? attached.map((item) => item.name).join(", ") : "none"}
-                      </td>
-                      <td class="updated hide-sm" data-label="Updated">{formatDate(vm.updated_at)}</td>
+                          {attached.length ? attached.map((item) => item.name).join(", ") : "none"}
+                        </td>
+                      ) : null}
+                      {visibleColumns.has("updated") ? (
+                        <td class="updated hide-sm" data-label="Updated">{formatDate(vm.updated_at)}</td>
+                      ) : null}
                       <td class="row-actions-col">
                         <div class="actions">
                           {running ? (

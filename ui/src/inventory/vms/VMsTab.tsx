@@ -3,6 +3,7 @@ import { api } from "../../shared/api";
 import { showToast } from "../../shared/toast";
 import { EntityLabels, useEntityLabels } from "../../shared/labels";
 import { matchesWorkloadQuery } from "../../shared/filter";
+import { ColumnPicker, useVisibleColumns } from "../../shared/columns";
 import { BulkActionBar, SelectAllCheckbox } from "../../shared/selection";
 import type {
   Disk,
@@ -19,6 +20,17 @@ import { diskNeedsThinPool } from "./disk-predicates";
 import { navigate, useRoute } from "../router";
 
 const numberFormat = new Intl.NumberFormat();
+const VM_COLUMNS = [
+  { id: "status", label: "Status" },
+  { id: "vcpus", label: "vCPU" },
+  { id: "memory", label: "Memory" },
+  { id: "cgroup", label: "Cgroup" },
+  { id: "disks", label: "Disks" },
+  { id: "boot", label: "Boot" },
+  { id: "console", label: "Console" },
+  { id: "network", label: "Network" },
+  { id: "updated", label: "Updated" },
+] as const;
 
 /**
  * formatDate renders an ISO timestamp as a localized medium date and short time, returning an
@@ -72,6 +84,11 @@ export function VMsTab() {
   const [filter, setFilter] = useState("");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [bulkBusy, setBulkBusy] = useState(false);
+  const {
+    visible: visibleColumns,
+    toggleColumn,
+    resetColumns,
+  } = useVisibleColumns("rookery:ui:columns:vms", VM_COLUMNS);
   const [dialog, setDialog] = useState<{ vm: VM | null } | null>(null);
   const [monitorVM, setMonitorVM] = useState<VM | null>(null);
   const entityLabels = useEntityLabels("vm");
@@ -568,6 +585,12 @@ export function VMsTab() {
               disabled={vms.length === 0}
               onInput={(event) => setFilter(event.currentTarget.value)}
             />
+            <ColumnPicker
+              options={VM_COLUMNS}
+              visible={visibleColumns}
+              onToggle={toggleColumn}
+              onReset={resetColumns}
+            />
             <button class="button ghost" type="button" disabled={loading} onClick={() => void refreshAll()}>
               {loading ? "Refreshing…" : "Refresh"}
             </button>
@@ -683,17 +706,19 @@ export function VMsTab() {
                     />
                   </th>
                   <th scope="col">Name</th>
-                  <th scope="col">Status</th>
-                  <th scope="col">vCPU</th>
-                  <th scope="col">Memory</th>
-                  <th scope="col">Cgroup</th>
-                  <th scope="col">Disks</th>
-                  <th scope="col">Boot</th>
-                  <th scope="col">Console</th>
-                  <th scope="col">Network</th>
-                  <th scope="col" class="hide-sm">
-                    Updated
-                  </th>
+                  {visibleColumns.has("status") ? <th scope="col">Status</th> : null}
+                  {visibleColumns.has("vcpus") ? <th scope="col">vCPU</th> : null}
+                  {visibleColumns.has("memory") ? <th scope="col">Memory</th> : null}
+                  {visibleColumns.has("cgroup") ? <th scope="col">Cgroup</th> : null}
+                  {visibleColumns.has("disks") ? <th scope="col">Disks</th> : null}
+                  {visibleColumns.has("boot") ? <th scope="col">Boot</th> : null}
+                  {visibleColumns.has("console") ? <th scope="col">Console</th> : null}
+                  {visibleColumns.has("network") ? <th scope="col">Network</th> : null}
+                  {visibleColumns.has("updated") ? (
+                    <th scope="col" class="hide-sm">
+                      Updated
+                    </th>
+                  ) : null}
                   <th scope="col" class="row-actions-col">
                     <span class="sr-only">Actions</span>
                   </th>
@@ -735,64 +760,82 @@ export function VMsTab() {
                           onSaved={(labels) => entityLabels.setEntityLabels(vm.id, labels)}
                         />
                       </td>
-                      <td class="cell-status">
-                        <span class="status-badge" data-status={paused ? "paused" : vm.status}>
-                          {paused ? vm.run_state : vm.status}
-                        </span>
-                      </td>
-                      <td class="mono" data-label="vCPU">{numberFormat.format(vm.vcpus)}</td>
-                      <td class="mono" data-label="Memory">{formatMemory(vm.memory_mb)}</td>
-                      <td
-                        class={vm.cgroup_class ? "mono" : "mono muted"}
-                        data-label="Cgroup"
-                        title={vm.cgroup_class ? `Cgroup class: ${vm.cgroup_class}` : "Shared cgroup"}
-                      >
-                        {vm.cgroup_class || "shared"}
-                      </td>
-                      <td
-                        class={disksForVM.length ? "mono" : "mono muted"}
-                        data-label="Disks"
-                        title={
-                          disksForVM.length
-                            ? disksForVM
-                                .map(
-                                  (disk) =>
-                                    `${disk.name} · ${formatByteSize(
-                                      disk.size_bytes || disk.size_gb * 1024 ** 3
-                                    )}`
-                                )
-                                .join(", ")
-                            : undefined
-                        }
-                      >
-                        {disksForVM.length ? disksForVM.map((disk) => disk.name).join(", ") : "—"}
-                      </td>
-                      <td
-                        class={bootMedia ? "mono" : "mono muted"}
-                        data-label="Boot"
-                        title={bootMedia?.path || undefined}
-                      >
-                        {bootMedia ? bootMedia.name : "disk"}
-                      </td>
-                      <td class={vm.console_enabled ? "mono" : "mono muted"} data-label="Console">
-                        {vm.console_enabled ? "enabled" : "disabled"}
-                      </td>
-                      <td
-                        class={vmInterfaces.length ? "mono" : "mono muted"}
-                        data-label="Network"
-                        title={
-                          vmInterfaces.length
-                            ? vmInterfaces
-                                .map((iface) => `${iface.name} (${iface.network_name})`)
-                                .join(", ")
-                            : undefined
-                        }
-                      >
-                        {vmInterfaces.length
-                          ? vmInterfaces.map((iface) => iface.network_name || iface.name).join(", ")
-                          : "none"}
-                      </td>
-                      <td class="updated hide-sm" data-label="Updated">{formatDate(vm.updated_at)}</td>
+                      {visibleColumns.has("status") ? (
+                        <td class="cell-status">
+                          <span class="status-badge" data-status={paused ? "paused" : vm.status}>
+                            {paused ? vm.run_state : vm.status}
+                          </span>
+                        </td>
+                      ) : null}
+                      {visibleColumns.has("vcpus") ? (
+                        <td class="mono" data-label="vCPU">{numberFormat.format(vm.vcpus)}</td>
+                      ) : null}
+                      {visibleColumns.has("memory") ? (
+                        <td class="mono" data-label="Memory">{formatMemory(vm.memory_mb)}</td>
+                      ) : null}
+                      {visibleColumns.has("cgroup") ? (
+                        <td
+                          class={vm.cgroup_class ? "mono" : "mono muted"}
+                          data-label="Cgroup"
+                          title={vm.cgroup_class ? `Cgroup class: ${vm.cgroup_class}` : "Shared cgroup"}
+                        >
+                          {vm.cgroup_class || "shared"}
+                        </td>
+                      ) : null}
+                      {visibleColumns.has("disks") ? (
+                        <td
+                          class={disksForVM.length ? "mono" : "mono muted"}
+                          data-label="Disks"
+                          title={
+                            disksForVM.length
+                              ? disksForVM
+                                  .map(
+                                    (disk) =>
+                                      `${disk.name} · ${formatByteSize(
+                                        disk.size_bytes || disk.size_gb * 1024 ** 3
+                                      )}`
+                                  )
+                                  .join(", ")
+                              : undefined
+                          }
+                        >
+                          {disksForVM.length ? disksForVM.map((disk) => disk.name).join(", ") : "—"}
+                        </td>
+                      ) : null}
+                      {visibleColumns.has("boot") ? (
+                        <td
+                          class={bootMedia ? "mono" : "mono muted"}
+                          data-label="Boot"
+                          title={bootMedia?.path || undefined}
+                        >
+                          {bootMedia ? bootMedia.name : "disk"}
+                        </td>
+                      ) : null}
+                      {visibleColumns.has("console") ? (
+                        <td class={vm.console_enabled ? "mono" : "mono muted"} data-label="Console">
+                          {vm.console_enabled ? "enabled" : "disabled"}
+                        </td>
+                      ) : null}
+                      {visibleColumns.has("network") ? (
+                        <td
+                          class={vmInterfaces.length ? "mono" : "mono muted"}
+                          data-label="Network"
+                          title={
+                            vmInterfaces.length
+                              ? vmInterfaces
+                                  .map((iface) => `${iface.name} (${iface.network_name})`)
+                                  .join(", ")
+                              : undefined
+                          }
+                        >
+                          {vmInterfaces.length
+                            ? vmInterfaces.map((iface) => iface.network_name || iface.name).join(", ")
+                            : "none"}
+                        </td>
+                      ) : null}
+                      {visibleColumns.has("updated") ? (
+                        <td class="updated hide-sm" data-label="Updated">{formatDate(vm.updated_at)}</td>
+                      ) : null}
                       <td class="row-actions-col">
                         <div class="actions">
                           <button

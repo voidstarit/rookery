@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import type { DHCPVNF, VNF } from "../src/inventory/types";
+import { normalizeVisibleColumns } from "../src/shared/columns.tsx";
 import { matchesWorkloadQuery } from "../src/shared/filter.ts";
 import { defaultDHCPVNFForm } from "../src/inventory/vnfs/DHCPVNFForm.tsx";
 import {
@@ -167,4 +168,15 @@ test("workload filter matches names, descriptions, and labels case-insensitively
   assert.equal(matchesWorkloadQuery("web edge", workload), true);
   assert.equal(matchesWorkloadQuery("web database", workload), false);
   assert.equal(matchesWorkloadQuery("edge", { name: "disk-1" }), false);
+});
+
+test("visible column storage keeps known columns and defaults to all columns", () => {
+  const options = [
+    { id: "status", label: "Status" },
+    { id: "vcpus", label: "vCPU" },
+    { id: "memory", label: "Memory" },
+  ] as const;
+  assert.deepEqual([...normalizeVisibleColumns(undefined, options)], ["status", "vcpus", "memory"]);
+  assert.deepEqual([...normalizeVisibleColumns(["memory", "removed", 7], options)], ["memory"]);
+  assert.deepEqual([...normalizeVisibleColumns([], options)], []);
 });
