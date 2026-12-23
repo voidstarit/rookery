@@ -3,6 +3,7 @@ import { api } from "../../shared/api";
 import { showToast } from "../../shared/toast";
 import { EntityLabels, useEntityLabels } from "../../shared/labels";
 import { matchesWorkloadQuery } from "../../shared/filter";
+import { BulkActionBar, SelectAllCheckbox } from "../../shared/selection";
 import type {
   Disk,
   Media,
@@ -46,6 +47,14 @@ function vmDisks(vm: VM) {
 }
 
 /**
+ * isVMActive reports whether the VM is running or transitioning to running, matching the row
+ * Stop/Start toggle.
+ */
+function isVMActive(vm: VM): boolean {
+  return vm.status === "running" || vm.status === "starting";
+}
+
+/**
  * VMsTab renders the VM inventory table with status, resource, disk, network, and console
  * columns plus create, start, stop, resume, edit, monitor, and delete actions. It gates creation
  * on VPP and thin-pool readiness, polls VMs every five seconds while the route is visible, and
@@ -61,10 +70,30 @@ export function VMsTab() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [filter, setFilter] = useState("");
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [bulkBusy, setBulkBusy] = useState(false);
   const [dialog, setDialog] = useState<{ vm: VM | null } | null>(null);
   const [monitorVM, setMonitorVM] = useState<VM | null>(null);
   const entityLabels = useEntityLabels("vm");
   const route = useRoute();
+
+  useEffect(() => {
+    const valid = new Set(vms.map((vm) => vm.id));
+    setSelectedIds((current) => {
+      for (const id of current) {
+        if (!valid.has(id)) {
+          const next = new Set<string>();
+          for (const item of current) {
+            if (valid.has(item)) {
+              next.add(item);
+            }
+          }
+          return next;
+        }
+      }
+      return current;
+    });
+  }, [vms]);
 
   useEffect(() => {
     if (route.segments[0] !== "vms") {
@@ -373,6 +402,153 @@ export function VMsTab() {
             vms.length === 1 ? "" : "s"
           } · ${running} running`
         : `${vms.length} instance${vms.length === 1 ? "" : "s"} · ${running} running`;
+  const selectedVMs = vms.filter((vm) => selectedIds.has(vm.id));
+  const startableSelected = selectedVMs.filter((vm) => !isVMActive(vm));
+  const activeSelected = selectedVMs.filter(isVMActive);
+  const restartableSelected = selectedVMs.filter((vm) => vm.status === "running");
+  const pausedSelected = selectedVMs.filter((vm) =>
+    Boolean(vm.run_state?.startsWith("paused"))
+  );
+  const allFilteredSelected =
+    filteredVMs.length > 0 && filteredVMs.every((vm) => selectedIds.has(vm.id));
+  const someFilteredSelected = filteredVMs.some((vm) => selectedIds.has(vm.id));
+
+  const toggleVMSelection = (id: string, checked: boolean) => {
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      if (checked) {
+        next.add(id);
+      } else {
+        next.delete(id);
+      }
+      return next;
+    });
+  };
+
+  const toggleFilteredVMs = (checked: boolean) => {
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      for (const vm of filteredVMs) {
+        if (checked) {
+          next.add(vm.id);
+        } else {
+          next.delete(vm.id);
+        }
+      }
+      return next;
+    });
+  };
+
+  const runBulkVMOperation = async (
+    action: "start" | "stop" | "resume" | "restart",
+    targets: VM[]
+  ) => {
+    if (targets.length === 0 || bulkBusy) {
+      return;
+    }
+    const verbs = {
+      start: { present: "start", past: "Started" },
+      stop: { present: "stop", past: "Stopped" },
+      resume: { present: "resume", past: "Resumed" },
+      restart: { present: "restart", past: "Restarted" },
+    } as const;
+    const verb = verbs[action];
+    setBulkBusy(true);
+    setError("");
+    try {
+      const results = await Promise.allSettled(
+        targets.map(async (vm) => {
+          if (action === "restart") {
+            await api<VM>(`/api/vms/${vm.id}/stop`, { method: "POST" });
+            return api<VM>(`/api/vms/${vm.id}/start`, { method: "POST" });
+          }
+          return api<VM>(`/api/vms/${vm.id}/${action}`, { method: "POST" });
+        })
+      );
+      const updated = new Map<string, VM>();
+      const failures: unknown[] = [];
+      results.forEach((result, index) => {
+        if (result.status === "fulfilled") {
+          updated.set(targets[index].id, result.value);
+        } else {
+          failures.push(result.reason);
+        }
+      });
+      if (updated.size > 0) {
+        publishVMs(vms.map((item) => updated.get(item.id) ?? item));
+      }
+      await Promise.allSettled(
+        updated.size > 0 ? [loadVMs(false), loadDisks()] : [loadVMs(false)]
+      );
+      if (failures.length > 0) {
+        const detail = failures[0] instanceof Error ? failures[0].message : String(failures[0]);
+        setError(
+          `Could not ${verb.present} ${failures.length} of ${targets.length} VM${
+            targets.length === 1 ? "" : "s"
+          }: ${detail}`
+        );
+      }
+      if (updated.size > 0) {
+        showToast(`${verb.past} ${updated.size} VM${updated.size === 1 ? "" : "s"}`);
+      }
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const deleteSelectedVMs = async () => {
+    const targets = selectedVMs;
+    if (targets.length === 0 || bulkBusy) {
+      return;
+    }
+    const label = `${targets.length} VM${targets.length === 1 ? "" : "s"}`;
+    if (
+      !window.confirm(
+        `Delete ${label}?\n\nThis removes the inventory records only. Attached disks remain available.`
+      )
+    ) {
+      return;
+    }
+    setBulkBusy(true);
+    setError("");
+    try {
+      const results = await Promise.allSettled(
+        targets.map((vm) => api(`/api/vms/${vm.id}`, { method: "DELETE" }))
+      );
+      const deleted = new Set<string>();
+      const failed = new Set<string>();
+      let firstFailure: unknown;
+      results.forEach((result, index) => {
+        if (result.status === "fulfilled") {
+          deleted.add(targets[index].id);
+        } else {
+          failed.add(targets[index].id);
+          if (firstFailure === undefined) {
+            firstFailure = result.reason;
+          }
+        }
+      });
+      if (deleted.size > 0) {
+        publishVMs(vms.filter((vm) => !deleted.has(vm.id)));
+      }
+      setSelectedIds(failed);
+      await Promise.allSettled([loadVMs(false), loadDisks(), loadInterfaces()]);
+      if (failed.size > 0) {
+        const detail =
+          firstFailure instanceof Error ? firstFailure.message : String(firstFailure);
+        setError(
+          `Could not delete ${failed.size} of ${targets.length} VM${
+            targets.length === 1 ? "" : "s"
+          }: ${detail}`
+        );
+      }
+      if (deleted.size > 0) {
+        showToast(`Deleted ${deleted.size} VM${deleted.size === 1 ? "" : "s"}`);
+      }
+    } finally {
+      setBulkBusy(false);
+    }
+  };
 
   return (
     <>
@@ -404,6 +580,83 @@ export function VMsTab() {
           </div>
         ) : null}
 
+        <BulkActionBar
+          selectedCount={selectedVMs.length}
+          busy={bulkBusy}
+          onClear={() => setSelectedIds(new Set())}
+        >
+          <button
+            class="button ghost"
+            type="button"
+            disabled={bulkBusy || startableSelected.length === 0}
+            title={
+              startableSelected.length === 0
+                ? "No selected VMs can be started."
+                : ""
+            }
+            onClick={() => void runBulkVMOperation("start", startableSelected)}
+          >
+            Start{startableSelected.length > 0 ? ` (${startableSelected.length})` : ""}
+          </button>
+          <button
+            class="button ghost"
+            type="button"
+            disabled={bulkBusy || activeSelected.length === 0}
+            title={
+              activeSelected.length === 0 ? "No selected VMs are running." : ""
+            }
+            onClick={() => void runBulkVMOperation("stop", activeSelected)}
+          >
+            Stop{activeSelected.length > 0 ? ` (${activeSelected.length})` : ""}
+          </button>
+          <button
+            class="button ghost"
+            type="button"
+            disabled={bulkBusy || restartableSelected.length === 0}
+            title={
+              restartableSelected.length === 0
+                ? "No selected VMs are running to restart."
+                : ""
+            }
+            onClick={() => void runBulkVMOperation("restart", restartableSelected)}
+          >
+            Restart{restartableSelected.length > 0 ? ` (${restartableSelected.length})` : ""}
+          </button>
+          {pausedSelected.length > 0 ? (
+            <button
+              class="button ghost"
+              type="button"
+              disabled={bulkBusy}
+              onClick={() => void runBulkVMOperation("resume", pausedSelected)}
+            >
+              Resume ({pausedSelected.length})
+            </button>
+          ) : null}
+          <button
+            class="button ghost danger"
+            type="button"
+            disabled={bulkBusy}
+            onClick={() => void deleteSelectedVMs()}
+          >
+            Delete ({selectedVMs.length})
+          </button>
+        </BulkActionBar>
+
+        {vms.length > 0 && filteredVMs.length > 0 ? (
+          <div class="mobile-select-bar">
+            <label class="checkbox-row">
+              <SelectAllCheckbox
+                checked={allFilteredSelected}
+                indeterminate={someFilteredSelected && !allFilteredSelected}
+                disabled={filteredVMs.length === 0}
+                label="Select all visible VMs"
+                onChange={toggleFilteredVMs}
+              />
+              <span>Select all visible ({filteredVMs.length})</span>
+            </label>
+          </div>
+        ) : null}
+
         <div class="table-wrap">
           {vms.length > 0 && filteredVMs.length === 0 ? (
             <div class="empty">
@@ -417,9 +670,18 @@ export function VMsTab() {
               </button>
             </div>
           ) : vms.length > 0 ? (
-            <table>
+            <table class="responsive-table">
               <thead>
                 <tr>
+                  <th scope="col" class="selection-col">
+                    <SelectAllCheckbox
+                      checked={allFilteredSelected}
+                      indeterminate={someFilteredSelected && !allFilteredSelected}
+                      disabled={filteredVMs.length === 0}
+                      label="Select all visible VMs"
+                      onChange={toggleFilteredVMs}
+                    />
+                  </th>
                   <th scope="col">Name</th>
                   <th scope="col">Status</th>
                   <th scope="col">vCPU</th>
@@ -432,7 +694,7 @@ export function VMsTab() {
                   <th scope="col" class="hide-sm">
                     Updated
                   </th>
-                  <th scope="col">
+                  <th scope="col" class="row-actions-col">
                     <span class="sr-only">Actions</span>
                   </th>
                 </tr>
@@ -442,11 +704,23 @@ export function VMsTab() {
                   const disksForVM = vmDisks(vm);
                   const bootMedia = media.find((item) => item.id === vm.boot_media_id) || vm.boot_media;
                   const vmInterfaces = Array.isArray(vm.interfaces) ? vm.interfaces : [];
-                  const active = vm.status === "running" || vm.status === "starting";
+                  const active = isVMActive(vm);
                   const paused = Boolean(vm.run_state?.startsWith("paused"));
+                  const selected = selectedIds.has(vm.id);
                   return (
-                    <tr key={vm.id}>
-                      <td>
+                    <tr key={vm.id} class={selected ? "selected-row" : undefined}>
+                      <td class="selection-col">
+                        <input
+                          class="selection-checkbox"
+                          type="checkbox"
+                          aria-label={`Select ${vm.name}`}
+                          checked={selected}
+                          onChange={(event) =>
+                            toggleVMSelection(vm.id, event.currentTarget.checked)
+                          }
+                        />
+                      </td>
+                      <td class="cell-primary">
                         <span class="vm-name">{vm.name}</span>
                         {vm.description ? (
                           <span class="vm-description" title={vm.description}>
@@ -461,21 +735,23 @@ export function VMsTab() {
                           onSaved={(labels) => entityLabels.setEntityLabels(vm.id, labels)}
                         />
                       </td>
-                      <td>
+                      <td class="cell-status">
                         <span class="status-badge" data-status={paused ? "paused" : vm.status}>
                           {paused ? vm.run_state : vm.status}
                         </span>
                       </td>
-                      <td class="mono">{numberFormat.format(vm.vcpus)}</td>
-                      <td class="mono">{formatMemory(vm.memory_mb)}</td>
+                      <td class="mono" data-label="vCPU">{numberFormat.format(vm.vcpus)}</td>
+                      <td class="mono" data-label="Memory">{formatMemory(vm.memory_mb)}</td>
                       <td
                         class={vm.cgroup_class ? "mono" : "mono muted"}
+                        data-label="Cgroup"
                         title={vm.cgroup_class ? `Cgroup class: ${vm.cgroup_class}` : "Shared cgroup"}
                       >
                         {vm.cgroup_class || "shared"}
                       </td>
                       <td
                         class={disksForVM.length ? "mono" : "mono muted"}
+                        data-label="Disks"
                         title={
                           disksForVM.length
                             ? disksForVM
@@ -491,14 +767,19 @@ export function VMsTab() {
                       >
                         {disksForVM.length ? disksForVM.map((disk) => disk.name).join(", ") : "—"}
                       </td>
-                      <td class={bootMedia ? "mono" : "mono muted"} title={bootMedia?.path || undefined}>
+                      <td
+                        class={bootMedia ? "mono" : "mono muted"}
+                        data-label="Boot"
+                        title={bootMedia?.path || undefined}
+                      >
                         {bootMedia ? bootMedia.name : "disk"}
                       </td>
-                      <td class={vm.console_enabled ? "mono" : "mono muted"}>
+                      <td class={vm.console_enabled ? "mono" : "mono muted"} data-label="Console">
                         {vm.console_enabled ? "enabled" : "disabled"}
                       </td>
                       <td
                         class={vmInterfaces.length ? "mono" : "mono muted"}
+                        data-label="Network"
                         title={
                           vmInterfaces.length
                             ? vmInterfaces
@@ -511,8 +792,8 @@ export function VMsTab() {
                           ? vmInterfaces.map((iface) => iface.network_name || iface.name).join(", ")
                           : "none"}
                       </td>
-                      <td class="updated hide-sm">{formatDate(vm.updated_at)}</td>
-                      <td>
+                      <td class="updated hide-sm" data-label="Updated">{formatDate(vm.updated_at)}</td>
+                      <td class="row-actions-col">
                         <div class="actions">
                           <button
                             class={active ? "row-action danger" : "row-action"}

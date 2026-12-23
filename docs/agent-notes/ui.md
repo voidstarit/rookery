@@ -62,7 +62,7 @@ unreachable orphan.
 tests (DNS integration on/off, canonical parent diff, clearing integration, and BGP defaults) plus
 the workload filter helper tests.
 
-## VM and LightVM filtering
+## VM and LightVM filtering and bulk actions
 
 The VMs tab and the LightVM instances sub-tab each render a client-side search input that filters
 their table by name, description, and labels (tags), case-insensitively. Whitespace-separated terms
@@ -70,6 +70,19 @@ must all match, possibly across different fields. Filtering runs over the full l
 the sidebar/tab counts at the total, shows a "Showing X of Y" panel subtitle while active, and
 shows a clearable no-match empty state instead of the first-run empty state. The shared matcher
 lives in `ui/src/shared/filter.ts`; it does not add server-side query parameters.
+
+Both tables also support row selection with a select-all checkbox for the visible filtered rows.
+When rows are selected, `BulkActionBar` (`ui/src/shared/selection.tsx`) appears above the table and
+offers Start, Stop, Restart, and Delete for VMs and LightVMs; VM Resume appears when a selected VM
+is paused, and ephemeral LightVMs are excluded from bulk restart because stopping them terminates
+their definition. Restart runs stop then start per target. Bulk actions run per selected row
+through `Promise.allSettled`, keep failed rows selected, show a success toast and/or error banner,
+and reload the list afterward. The selection and action columns stay sticky during horizontal table
+scrolling so per-row actions remain reachable. Responsive tables use compact desktop spacing and
+switch via a container query to labeled card rows with a select-all bar whenever their panel is
+narrower than 1500px, placing all metadata and per-row actions in a single vertical card so no
+horizontal scrolling is needed on small screens. Inventory panels otherwise fill the available main
+area on wide screens instead of being capped to a narrow centered column.
 
 ## HTTP client
 
