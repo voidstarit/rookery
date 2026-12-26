@@ -28,7 +28,7 @@ require (
 	github.com/miekg/dns v1.1.74
 	github.com/onsi/ginkgo/v2 v2.39.0
 	github.com/onsi/gomega v1.45.0
-	github.com/voidstarit/kouja v0.2.6
+	github.com/voidstarit/kouja v0.4.0
 )
 
 require (
