@@ -4,7 +4,7 @@ go 1.26.7
 
 require (
 	github.com/coredhcp/coredhcp v0.0.0-20260217182248-a0841cb3038f
-	github.com/envoyproxy/protoc-gen-validate v1.3.3
+	github.com/envoyproxy/protoc-gen-validate v1.3.4
 	github.com/google/uuid v1.6.0
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.34.0
 	github.com/hashicorp/terraform-plugin-framework v1.19.0
